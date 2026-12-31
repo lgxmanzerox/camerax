@@ -1,0 +1,6 @@
+{
+  "name": "CineLUT",
+  "description": "كاميرا احترافية بأسلوب سينمائي مع معاينة مباشرة للفلاتر ومجموعة محاكاة أفلام Fujifilm الكاملة وفلاتر سينمائية واستيراد ملفات .cube",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
