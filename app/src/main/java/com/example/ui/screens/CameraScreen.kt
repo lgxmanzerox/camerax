@@ -145,6 +145,7 @@ fun CameraScreen(
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val prefs by viewModel.prefs.collectAsStateWithLifecycle()
     val allLooks by viewModel.allLooks.collectAsStateWithLifecycle()
+    val filterLists by viewModel.filterLists.collectAsStateWithLifecycle()
     val activeLutStrip by viewModel.activeLutStrip.collectAsStateWithLifecycle()
     val refBitmap by viewModel.referenceBitmap.collectAsStateWithLifecycle()
     val lenses by viewModel.availableLenses.collectAsStateWithLifecycle()
@@ -243,9 +244,10 @@ fun CameraScreen(
         }
     }
 
-    val filteredCarouselLooks = remember(allLooks, uiState.activeCategory) {
-        if (uiState.activeCategory == LookCategory.ALL) allLooks
-        else allLooks.filter { it.category == uiState.activeCategory }
+    val filteredCarouselLooks = remember(allLooks, uiState.activeListId) {
+        val lid = uiState.activeListId
+        if (lid == null) allLooks
+        else allLooks.filter { it.isNeutralBaseline || it.listId == lid }
     }
 
     val currentZoom by rememberUpdatedState(zoomRatio)
@@ -713,7 +715,7 @@ fun CameraScreen(
                         color = CineTextPrimary
                     )
                     Text(
-                        text = "يمكنك تجربة جميع فلاتر Fujifilm الآن أو تشغيل العدسة المباشرة.",
+                        text = "استورد ملفات .cube أو ابنِ وصفاتك اللونية أو شغّل العدسة المباشرة.",
                         style = MaterialTheme.typography.bodySmall,
                         color = CineTextSecondary
                     )
@@ -847,7 +849,7 @@ fun CameraScreen(
                 )
             }
 
-            // Quick category chips + active look badge
+            // Quick custom-list chips + intensity pill
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -859,34 +861,80 @@ fun CameraScreen(
                     modifier = Modifier
                         .weight(1f)
                         .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    LookCategory.entries.forEach { cat ->
-                        val selected = uiState.activeCategory == cat
-                        Box(
+                    val allSelected = uiState.activeListId == null
+                    Box(
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (allSelected) CineAmber.copy(alpha = 0.22f) else CineVoid.copy(alpha = 0.5f))
+                            .border(1.dp, if (allSelected) CineAmber else CineBorder.copy(alpha = 0.5f), RoundedCornerShape(8.dp))
+                            .clickable { viewModel.setCarouselListFilter(null) }
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "الكل",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (allSelected) CineAmber else CineTextSecondary,
+                            fontWeight = if (allSelected) FontWeight.SemiBold else FontWeight.Normal,
+                            maxLines = 1
+                        )
+                    }
+
+                    filterLists.forEach { list ->
+                        val selected = uiState.activeListId == list.id
+                        val dotColor = Color(list.colorHex)
+                        Row(
                             modifier = Modifier
                                 .minimumInteractiveComponentSize()
                                 .clip(RoundedCornerShape(8.dp))
-                                .background(if (selected) CineAmber.copy(alpha = 0.22f) else CineVoid.copy(alpha = 0.5f))
-                                .border(1.dp, if (selected) CineAmber else CineBorder.copy(alpha = 0.5f), RoundedCornerShape(8.dp))
-                                .clickable { viewModel.setCarouselCategory(cat) }
+                                .background(if (selected) dotColor.copy(alpha = 0.22f) else CineVoid.copy(alpha = 0.5f))
+                                .border(1.dp, if (selected) dotColor else CineBorder.copy(alpha = 0.5f), RoundedCornerShape(8.dp))
+                                .clickable { viewModel.setCarouselListFilter(list.id) }
                                 .padding(horizontal = 9.dp, vertical = 5.dp),
-                            contentAlignment = Alignment.Center
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
                         ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(dotColor)
+                            )
                             Text(
-                                text = cat.labelAr,
+                                text = list.name,
                                 style = MaterialTheme.typography.bodySmall,
-                                color = if (selected) CineAmber else CineTextSecondary,
+                                color = if (selected) CineTextPrimary else CineTextSecondary,
                                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                                 maxLines = 1
                             )
                         }
                     }
+
+                    Box(
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(CineVoid.copy(alpha = 0.5f))
+                            .border(1.dp, CineAmber.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
+                            .clickable { viewModel.navigateTo(AppScreen.LUT_LIBRARY) }
+                            .padding(horizontal = 9.dp, vertical = 5.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "+ قوائم / .cube",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = CineAmber,
+                            maxLines = 1
+                        )
+                    }
                 }
 
                 Spacer(modifier = Modifier.width(6.dp))
 
-                // Quick intensity button
                 TelemetryPill(
                     label = "قوة",
                     value = "${(uiState.adjustments.intensity * 100).roundToInt()}%",
@@ -896,11 +944,12 @@ fun CameraScreen(
                 )
             }
 
-            // Real-time Film Simulation Carousel
+            // Real-time Film Carousel (Original + User .cube + Recipes)
             LazyRow(
                 modifier = Modifier.fillMaxWidth(),
                 contentPadding = PaddingValues(horizontal = 12.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
                 items(filteredCarouselLooks, key = { it.id }) { look ->
                     LaunchedEffect(look.id) { viewModel.requestThumbnail(look) }
@@ -911,6 +960,24 @@ fun CameraScreen(
                         selected = isSelected,
                         onClick = { viewModel.selectLook(look) }
                     )
+                }
+                if (allLooks.size == 1) {
+                    item(key = "quick_import_card") {
+                        Column(
+                            modifier = Modifier
+                                .height(68.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(CineVoid.copy(alpha = 0.72f))
+                                .border(1.dp, CineAmber.copy(alpha = 0.7f), RoundedCornerShape(10.dp))
+                                .clickable { viewModel.navigateTo(AppScreen.LUT_LIBRARY) }
+                                .padding(horizontal = 12.dp),
+                            verticalArrangement = Arrangement.Center,
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Text("استيراد .cube", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = CineAmber)
+                            Text("أو بناء وصفة", fontSize = 9.5.sp, color = CineTextSecondary)
+                        }
+                    }
                 }
             }
 

@@ -4,9 +4,7 @@ import androidx.compose.ui.graphics.Color
 
 enum class LookCategory(val labelAr: String, val labelShort: String) {
     ALL("الكل", "ALL"),
-    FUJI_COLOR("Fuji ألوان", "FUJI"),
-    FUJI_BW("Fuji B&W", "B&W"),
-    CINEMA("سينما", "CINE"),
+    NEUTRAL("أصلي", "ORG"),
     CUSTOM_CUBE(".cube", "LUT"),
     USER_RECIPE("وصفاتي", "REC")
 }
@@ -34,6 +32,7 @@ data class HueBandShifts(
         r = 31 * r + lumShift.contentHashCode()
         return r
     }
+
     fun isDefault(): Boolean =
         hueDeg.all { kotlin.math.abs(it) < 0.01f } &&
             satMult.all { kotlin.math.abs(it - 1f) < 0.005f } &&
@@ -73,7 +72,7 @@ data class FilmLook(
     val highlights: Float = 0f,    // -1..+1
     val shadows: Float = 0f,       // -1..+1
     val fade: Float = 0f,          // 0..0.4 (black lift)
-    val shoulderRoll: Float = 0.08f, // soft film highlight roll-off
+    val shoulderRoll: Float = 0f,  // soft film highlight roll-off
     // Color character
     val saturation: Float = 1f,    // 0..2
     val vibrance: Float = 0f,      // -1..+1
@@ -104,17 +103,21 @@ data class FilmLook(
     val halation: Float = 0f,       // 0..1
     // External .cube reference
     val isCustomCube: Boolean = false,
+    val cubeDbId: Long? = null,
     val cubeFilePath: String? = null,
     // User recipe reference
     val recipeDbId: Long? = null,
-    val baseLookId: String? = null
-)
+    val baseLookId: String? = null,
+    // Custom list / collection organization
+    val listId: Long? = null
+) {
+    /** True when this look is the pure unmodified pass-through baseline. */
+    val isNeutralBaseline: Boolean
+        get() = id == LutCatalog.ORIGINAL_ID && !isCustomCube && recipeDbId == null
+}
 
 /**
  * Real-time adjustable parameters layered on top of the active FilmLook.
- * Shader-fast uniforms update at 60fps; baked LUT fields (temp, tint, vibrance,
- * colorChromeBlue, shoulderRoll, split toning, 6-band HSL) smoothly regenerate the 3D LUT strip
- * so live camera preview, photo capture, gallery studio, and exported .cube match identically.
  */
 data class RecipeAdjustments(
     val intensity: Float = 1f,          // 0..1 blend strength

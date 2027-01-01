@@ -437,7 +437,7 @@ fun BaseLookPickerSheet(
                 color = CineTextPrimary
             )
             Text(
-                text = "يتم الاحتفاظ بكل تعديلاتك الحالية فوق الفلتر الجديد",
+                text = "اختر «أصلي» لبناء وصفة من الصفر أو اختر أحد ملفات .cube المستوردة",
                 style = MaterialTheme.typography.bodySmall,
                 color = CineTextSecondary
             )

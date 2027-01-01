@@ -1,5 +1,6 @@
 package com.example.data
 
+import androidx.compose.ui.graphics.Color
 import androidx.room.Entity
 import androidx.room.PrimaryKey
 import com.example.lut.FilmLook
@@ -7,7 +8,14 @@ import com.example.lut.HueBandShifts
 import com.example.lut.LookCategory
 import com.example.lut.LutCatalog
 import com.example.lut.RecipeAdjustments
-import androidx.compose.ui.graphics.Color
+
+@Entity(tableName = "filter_lists")
+data class FilterListEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val name: String,
+    val colorHex: Long = 0xFFFFA01CL,
+    val createdAt: Long = System.currentTimeMillis()
+)
 
 @Entity(tableName = "film_recipes")
 data class FilmRecipeEntity(
@@ -38,7 +46,9 @@ data class FilmRecipeEntity(
     val shadowSat: Float = 0f,
     val highlightHue: Float = 40f,
     val highlightSat: Float = 0f,
-    val hslSerialized: String = ""
+    val hslSerialized: String = "",
+    // Custom list organization added in DB v3
+    val listId: Long? = null
 ) {
     fun toAdjustments() = RecipeAdjustments(
         intensity = intensity,
@@ -67,19 +77,23 @@ data class FilmRecipeEntity(
     )
 
     fun toFilmLook(importedCubes: List<FilmLook>): FilmLook {
-        val base = LutCatalog.findById(baseLookId)
-            ?: importedCubes.find { it.id == baseLookId }
-            ?: LutCatalog.defaultLook
+        val base = importedCubes.find { it.id == baseLookId }
+            ?: LutCatalog.findById(baseLookId)
+            ?: LutCatalog.neutralLook
         val short = name.trim().take(3).uppercase().ifEmpty { "REC" }
         return base.copy(
             id = "recipe_$id",
             name = name,
             shortCode = short,
-            descriptionAr = "وصفة مخصصة مبنية على ${base.name}",
+            descriptionAr = if (base.isCustomCube) "وصفة مبنية على ${base.name}" else "وصفة مخصصة",
             category = LookCategory.USER_RECIPE,
             badgeColor = Color(0xFFFFA01C),
+            isCustomCube = base.isCustomCube,
+            cubeDbId = null,
+            cubeFilePath = base.cubeFilePath,
             recipeDbId = id,
-            baseLookId = base.id
+            baseLookId = base.id,
+            listId = listId
         )
     }
 }
@@ -91,16 +105,20 @@ data class ImportedLutEntity(
     val shortCode: String,
     val filePath: String,
     val cubeSize: Int,
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    // Custom list organization added in DB v3
+    val listId: Long? = null
 ) {
     fun toFilmLook() = FilmLook(
         id = "cube_$id",
         name = name,
         shortCode = shortCode,
-        descriptionAr = "ملف 3D LUT خارجي (${cubeSize}×${cubeSize}×${cubeSize})",
+        descriptionAr = "ملف 3D LUT (${cubeSize}×${cubeSize}×${cubeSize})",
         category = LookCategory.CUSTOM_CUBE,
         badgeColor = Color(0xFFA78BFA),
         isCustomCube = true,
-        cubeFilePath = filePath
+        cubeDbId = id,
+        cubeFilePath = filePath,
+        listId = listId
     )
 }

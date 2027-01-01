@@ -25,11 +25,110 @@ object MediaOutputHelper {
     private fun timestamp(): String =
         SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
 
+    data class CapturedPhotoItem(
+        val uri: Uri,
+        val displayName: String,
+        val dateAddedSec: Long
+    )
+
+    /**
+     * Zero-copy fast writer for raw hardware JPEG bytes (used when no LUT needs CPU baking).
+     * Completes in ~20-50ms without decoding or re-compressing a 12MP Bitmap.
+     */
+    suspend fun saveRawJpegBytesToGallery(
+        context: Context,
+        jpegBytes: ByteArray,
+        tag: String = "ORG"
+    ): Uri? = withContext(Dispatchers.IO) {
+        val filename = "CineLUT_${tag}_${timestamp()}.jpg"
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, filename)
+            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/CineLUT")
+                put(MediaStore.Images.Media.IS_PENDING, 1)
+            }
+        }
+        val resolver = context.contentResolver
+        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+            ?: return@withContext null
+        try {
+            resolver.openOutputStream(uri)?.use { out ->
+                out.write(jpegBytes)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                values.clear()
+                values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+            }
+            uri
+        } catch (e: Exception) {
+            AppLogger.e("MediaOutputHelper", "saveRawJpegBytesToGallery failed", e)
+            resolver.delete(uri, null, null)
+            null
+        }
+    }
+
+    /**
+     * Queries photos saved by THIS app inside Pictures/CineLUT without requiring broad storage permissions.
+     */
+    suspend fun queryOwnCapturedPhotos(context: Context, limit: Int = 24): List<CapturedPhotoItem> =
+        withContext(Dispatchers.IO) {
+            val results = mutableListOf<CapturedPhotoItem>()
+            try {
+                val projection = arrayOf(
+                    MediaStore.Images.Media._ID,
+                    MediaStore.Images.Media.DISPLAY_NAME,
+                    MediaStore.Images.Media.DATE_ADDED,
+                    MediaStore.Images.Media.MIME_TYPE
+                )
+                val selection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    "${MediaStore.Images.Media.RELATIVE_PATH} LIKE ? AND ${MediaStore.Images.Media.MIME_TYPE} IN ('image/jpeg','image/png')"
+                } else {
+                    "${MediaStore.Images.Media.DISPLAY_NAME} LIKE ? AND ${MediaStore.Images.Media.MIME_TYPE} IN ('image/jpeg','image/png')"
+                }
+                val args = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    arrayOf("%CineLUT%")
+                } else {
+                    arrayOf("CineLUT_%")
+                }
+                val sort = "${MediaStore.Images.Media.DATE_ADDED} DESC"
+                context.contentResolver.query(
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                    projection,
+                    selection,
+                    args,
+                    sort
+                )?.use { cursor ->
+                    val idCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
+                    val nameCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DISPLAY_NAME)
+                    val dateCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_ADDED)
+                    while (cursor.moveToNext() && results.size < limit) {
+                        val id = cursor.getLong(idCol)
+                        val uri = android.content.ContentUris.withAppendedId(
+                            MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                            id
+                        )
+                        results.add(
+                            CapturedPhotoItem(
+                                uri = uri,
+                                displayName = cursor.getString(nameCol) ?: "CineLUT",
+                                dateAddedSec = cursor.getLong(dateCol)
+                            )
+                        )
+                    }
+                }
+            } catch (e: Exception) {
+                AppLogger.w("MediaOutputHelper", "queryOwnCapturedPhotos failed", e)
+            }
+            results
+        }
+
     suspend fun saveJpegToGallery(
         context: Context,
         bitmap: Bitmap,
         tag: String = "IMG",
-        quality: Int = 95
+        quality: Int = 92
     ): Uri? = withContext(Dispatchers.IO) {
         val filename = "CineLUT_${tag}_${timestamp()}.jpg"
         val values = ContentValues().apply {

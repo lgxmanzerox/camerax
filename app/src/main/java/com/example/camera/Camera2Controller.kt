@@ -125,7 +125,7 @@ class Camera2Controller(private val context: Context) {
     private var currentVideoFile: File? = null
 
     private var lastCaptureResult: TotalCaptureResult? = null
-    private var pendingPhotoCallback: ((Bitmap?, ByteArray?, Boolean) -> Unit)? = null
+    private var pendingPhotoCallback: ((ByteArray?, Int) -> Unit)? = null
     private var pendingDngSaveCallback: ((DngCreator, android.media.Image) -> Unit)? = null
 
     private val _availableLenses = MutableStateFlow<List<CameraLensInfo>>(emptyList())
@@ -486,9 +486,7 @@ class Camera2Controller(private val context: Context) {
                         val buf = img.planes[0].buffer
                         val bytes = ByteArray(buf.remaining())
                         buf.get(bytes)
-                        val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                        val rotated = decoded?.let { rotateBitmap(it, getJpegOrientation(lens)) }
-                        pendingPhotoCallback?.invoke(rotated, bytes, false)
+                        pendingPhotoCallback?.invoke(bytes, getJpegOrientation(lens))
                     } finally {
                         img.close()
                     }
@@ -719,15 +717,15 @@ class Camera2Controller(private val context: Context) {
 
     fun capturePhoto(
         saveRaw: Boolean,
-        onJpegReady: (Bitmap?) -> Unit,
+        onJpegReady: (ByteArray?, Int) -> Unit,
         onDngReady: ((DngCreator, android.media.Image) -> Unit)? = null
     ) {
-        val device = cameraDevice ?: run { onJpegReady(null); return }
-        val session = captureSession ?: run { onJpegReady(null); return }
-        val lens = _activeLens.value ?: return
-        val jpegTarget = jpegReader?.surface ?: return
+        val device = cameraDevice ?: run { onJpegReady(null, 0); return }
+        val session = captureSession ?: run { onJpegReady(null, 0); return }
+        val lens = _activeLens.value ?: run { onJpegReady(null, 0); return }
+        val jpegTarget = jpegReader?.surface ?: run { onJpegReady(null, 0); return }
 
-        pendingPhotoCallback = { bmp, _, _ -> onJpegReady(bmp) }
+        pendingPhotoCallback = onJpegReady
         pendingDngSaveCallback = onDngReady
 
         try {
@@ -737,13 +735,13 @@ class Camera2Controller(private val context: Context) {
                 builder.addTarget(rawReader!!.surface)
             }
             applyManualParamsToBuilder(builder, lens)
-            builder.set(CaptureRequest.JPEG_QUALITY, 96.toByte())
+            builder.set(CaptureRequest.JPEG_QUALITY, 94.toByte())
             builder.set(CaptureRequest.JPEG_ORIENTATION, getJpegOrientation(lens))
             session.capture(builder.build(), null, bgHandler)
         } catch (e: Exception) {
             AppLogger.e("Camera2Controller", "capturePhoto failed", e)
             _cameraError.value = e.message
-            onJpegReady(null)
+            onJpegReady(null, 0)
         }
     }
 
@@ -905,6 +903,45 @@ class Camera2Controller(private val context: Context) {
         val res = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
         if (res != bmp) bmp.recycle()
         return res
+    }
+
+    /**
+     * Decodes a JPEG byte array respecting EXIF orientation (handles MediaTek devices where
+     * JPEG_ORIENTATION may already be applied physically OR written in EXIF header).
+     */
+    fun decodeJpegWithOrientation(bytes: ByteArray, fallbackRotationDeg: Int, maxSide: Int = 0): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        val longest = max(bounds.outWidth, bounds.outHeight)
+        var sample = 1
+        if (maxSide > 0 && longest > maxSide) {
+            while (longest / (sample * 2) >= maxSide) sample *= 2
+        }
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+            inMutable = true
+        }
+        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return null
+        // Check EXIF orientation tag if available; otherwise leave as encoded to avoid double-rotating
+        val exifDeg = try {
+            val exif = android.media.ExifInterface(java.io.ByteArrayInputStream(bytes))
+            when (
+                exif.getAttributeInt(
+                    android.media.ExifInterface.TAG_ORIENTATION,
+                    android.media.ExifInterface.ORIENTATION_UNDEFINED
+                )
+            ) {
+                android.media.ExifInterface.ORIENTATION_ROTATE_90 -> 90
+                android.media.ExifInterface.ORIENTATION_ROTATE_180 -> 180
+                android.media.ExifInterface.ORIENTATION_ROTATE_270 -> 270
+                android.media.ExifInterface.ORIENTATION_NORMAL -> 0
+                else -> fallbackRotationDeg
+            }
+        } catch (_: Exception) {
+            fallbackRotationDeg
+        }
+        return if (exifDeg != 0) rotateBitmap(bmp, exifDeg) else bmp
     }
 
     private fun kelvinToRggb(kelvin: Int): RggbChannelVector {

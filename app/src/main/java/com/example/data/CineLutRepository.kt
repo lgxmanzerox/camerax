@@ -8,6 +8,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.camera.StabilizationMode
 import com.example.lut.CubeLutParser
+import com.example.lut.LutCatalog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -40,9 +41,15 @@ enum class PeakingColor(val labelAr: String, val rgb: FloatArray) {
     RED("أحمر", floatArrayOf(0.95f, 0.25f, 0.25f))
 }
 
+enum class ProcessingEngine(val labelAr: String, val shortLabel: String) {
+    GPU("GPU (سريع)", "GPU"),
+    CPU("CPU (احتياطي)", "CPU")
+}
+
 data class CameraPrefs(
-    val lastLookId: String = "fuji_classic_chrome",
+    val lastLookId: String = LutCatalog.ORIGINAL_ID,
     val bakeLutOnCapture: Boolean = true,
+    val processingEngine: ProcessingEngine = ProcessingEngine.GPU,
     val saveRawDng: Boolean = false,
     val recordAudio: Boolean = true,
     val showHistogram: Boolean = true,
@@ -60,12 +67,14 @@ class CineLutRepository(
     private val context: Context,
     private val database: CineLutDatabase
 ) {
+    private val listDao = database.filterListDao()
     private val recipeDao = database.filmRecipeDao()
     private val lutDao = database.importedLutDao()
 
     private object Keys {
         val LAST_LOOK_ID = stringPreferencesKey("last_look_id")
         val BAKE_LUT = booleanPreferencesKey("bake_lut")
+        val PROCESSING_ENGINE = stringPreferencesKey("processing_engine")
         val SAVE_RAW = booleanPreferencesKey("save_raw")
         val RECORD_AUDIO = booleanPreferencesKey("record_audio")
         val SHOW_HISTOGRAM = booleanPreferencesKey("show_histogram")
@@ -79,13 +88,17 @@ class CineLutRepository(
         val STABILIZATION_MODE = stringPreferencesKey("stabilization_mode")
     }
 
+    val allLists: Flow<List<FilterListEntity>> = listDao.getAllLists()
     val allRecipes: Flow<List<FilmRecipeEntity>> = recipeDao.getAllRecipes()
     val allImportedLuts: Flow<List<ImportedLutEntity>> = lutDao.getAllImportedLuts()
 
     val prefs: Flow<CameraPrefs> = context.cinePrefs.data.map { p ->
         CameraPrefs(
-            lastLookId = p[Keys.LAST_LOOK_ID] ?: "fuji_classic_chrome",
+            lastLookId = p[Keys.LAST_LOOK_ID] ?: LutCatalog.ORIGINAL_ID,
             bakeLutOnCapture = p[Keys.BAKE_LUT] ?: true,
+            processingEngine = p[Keys.PROCESSING_ENGINE]?.let { name ->
+                ProcessingEngine.entries.find { it.name == name }
+            } ?: ProcessingEngine.GPU,
             saveRawDng = p[Keys.SAVE_RAW] ?: false,
             recordAudio = p[Keys.RECORD_AUDIO] ?: true,
             showHistogram = p[Keys.SHOW_HISTOGRAM] ?: true,
@@ -114,6 +127,10 @@ class CineLutRepository(
 
     suspend fun updateBakeLut(enabled: Boolean) {
         context.cinePrefs.edit { it[Keys.BAKE_LUT] = enabled }
+    }
+
+    suspend fun updateProcessingEngine(engine: ProcessingEngine) {
+        context.cinePrefs.edit { it[Keys.PROCESSING_ENGINE] = engine.name }
     }
 
     suspend fun updateSaveRaw(enabled: Boolean) {
@@ -160,15 +177,40 @@ class CineLutRepository(
         context.cinePrefs.edit { it[Keys.STABILIZATION_MODE] = mode.name }
     }
 
+    // ---- Lists / Collections ----
+    suspend fun createFilterList(name: String, colorHex: Long): Long =
+        listDao.insertList(FilterListEntity(name = name.trim(), colorHex = colorHex))
+
+    suspend fun renameFilterList(id: Long, name: String, colorHex: Long) =
+        listDao.updateList(id, name.trim(), colorHex)
+
+    suspend fun deleteFilterList(id: Long) = withContext(Dispatchers.IO) {
+        recipeDao.clearListFromRecipes(id)
+        lutDao.clearListFromLuts(id)
+        listDao.deleteListById(id)
+    }
+
+    suspend fun moveRecipeToList(recipeId: Long, listId: Long?) =
+        recipeDao.moveRecipeToList(recipeId, listId)
+
+    suspend fun moveLutToList(lutId: Long, listId: Long?) =
+        lutDao.moveLutToList(lutId, listId)
+
+    // ---- Recipes ----
     suspend fun saveRecipe(recipe: FilmRecipeEntity): Long = recipeDao.insertRecipe(recipe)
 
     suspend fun deleteRecipe(id: Long) = recipeDao.deleteRecipeById(id)
 
-    suspend fun importCubeLut(uri: Uri, fallbackName: String): Result<ImportedLutEntity> =
+    // ---- Imported .cube LUTs ----
+    suspend fun importCubeLut(
+        uri: Uri,
+        fallbackName: String,
+        targetListId: Long? = null
+    ): Result<ImportedLutEntity> =
         withContext(Dispatchers.IO) {
             try {
                 val lutsDir = File(context.filesDir, "luts").apply { mkdirs() }
-                val destFile = File(lutsDir, "lut_${System.currentTimeMillis()}.cube")
+                val destFile = File(lutsDir, "lut_${System.currentTimeMillis()}_${(Math.random() * 9999).toInt()}.cube")
                 context.contentResolver.openInputStream(uri)?.use { input ->
                     FileOutputStream(destFile).use { output ->
                         input.copyTo(output)
@@ -187,7 +229,8 @@ class CineLutRepository(
                     name = cleanName,
                     shortCode = shortCode,
                     filePath = destFile.absolutePath,
-                    cubeSize = parsed.size
+                    cubeSize = parsed.size,
+                    listId = targetListId
                 )
                 val id = lutDao.insertImportedLut(entity)
                 Result.success(entity.copy(id = id))

@@ -23,11 +23,15 @@ import com.example.data.CameraPrefs
 import com.example.data.CineLutDatabase
 import com.example.data.CineLutRepository
 import com.example.data.FilmRecipeEntity
+import com.example.data.FilterListEntity
 import com.example.data.GridMode
 import com.example.data.ImportedLutEntity
 import com.example.data.PeakingColor
+import com.example.data.ProcessingEngine
+import com.example.lut.CubeLutExporter
 import com.example.lut.FilmLook
 import com.example.lut.GlRenderParams
+import com.example.lut.GpuPhotoBaker
 import com.example.lut.LookCategory
 import com.example.lut.LutCatalog
 import com.example.lut.LutMath
@@ -74,7 +78,9 @@ data class MainUiState(
     val captureMode: CaptureMode = CaptureMode.PHOTO,
     val activeDial: ActiveDial = ActiveDial.NONE,
     val activeCategory: LookCategory = LookCategory.ALL,
+    val activeListId: Long? = null,
     val libraryCategory: LookCategory = LookCategory.ALL,
+    val libraryListId: Long? = null,
     val libraryQuery: String = "",
     val activeLook: FilmLook = LutCatalog.defaultLook,
     val adjustments: RecipeAdjustments = RecipeAdjustments(),
@@ -87,6 +93,7 @@ data class MainUiState(
     val selfTimerMode: SelfTimerMode = SelfTimerMode.OFF,
     val timerCountdown: Int = 0,
     val isProcessingCapture: Boolean = false,
+    val isSavingInBackground: Boolean = false,
     val lastSavedThumbnail: Bitmap? = null,
     val lastSavedUri: Uri? = null,
     val lastSavedMimeType: String = "image/jpeg",
@@ -97,6 +104,8 @@ data class MainUiState(
     val toastMessage: String? = null,
     // Gallery Studio state
     val studioBitmap: Bitmap? = null,
+    val studioPhotoUri: Uri? = null,
+    val studioIsLoading: Boolean = false,
     val studioIsExporting: Boolean = false
 )
 
@@ -111,6 +120,9 @@ class CineLutViewModel(application: Application) : AndroidViewModel(application)
 
     val prefs: StateFlow<CameraPrefs> = repository.prefs
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), CameraPrefs())
+
+    val filterLists: StateFlow<List<FilterListEntity>> = repository.allLists
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val savedRecipes: StateFlow<List<FilmRecipeEntity>> = repository.allRecipes
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -128,8 +140,11 @@ class CineLutViewModel(application: Application) : AndroidViewModel(application)
     val allLooks: StateFlow<List<FilmLook>> = combine(importedLuts, savedRecipes) { cubes, recipes ->
         val cubeLooks = cubes.map { it.toFilmLook() }
         val recipeLooks = recipes.map { it.toFilmLook(cubeLooks) }
-        recipeLooks + cubeLooks + LutCatalog.allBuiltInLooks
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), LutCatalog.allBuiltInLooks)
+        listOf(LutCatalog.neutralLook) + recipeLooks + cubeLooks
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), listOf(LutCatalog.neutralLook))
+
+    private val _capturedPhotos = MutableStateFlow<List<MediaOutputHelper.CapturedPhotoItem>>(emptyList())
+    val capturedPhotos: StateFlow<List<MediaOutputHelper.CapturedPhotoItem>> = _capturedPhotos
 
     private val _activeLutStrip = MutableStateFlow<LutStripPayload?>(null)
     val activeLutStrip: StateFlow<LutStripPayload?> = _activeLutStrip
@@ -150,7 +165,6 @@ class CineLutViewModel(application: Application) : AndroidViewModel(application)
     private var restoredInitialLook = false
 
     init {
-        // Load reference image once for instant GPU preview fallback & LUT thumbnails
         viewModelScope.launch(Dispatchers.IO) {
             val opts = BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.ARGB_8888 }
             val full = BitmapFactory.decodeResource(application.resources, R.drawable.img_lut_sample, opts)
@@ -159,17 +173,18 @@ class CineLutViewModel(application: Application) : AndroidViewModel(application)
                 val tw = 160
                 val th = (tw * full.height / full.width.coerceAtLeast(1)).coerceAtLeast(90)
                 smallSampleThumb = Bitmap.createScaledBitmap(full, tw, th, true)
-                prewarmThumbnails(LutCatalog.allBuiltInLooks.take(12))
+                prewarmThumbnails(allLooks.value)
             }
+            refreshCapturedPhotos()
         }
 
-        // Restore last used look & stabilization mode from DataStore
+        // Restore last used look (from neutral, imported cubes, or recipes) & stabilization mode
         viewModelScope.launch {
-            repository.prefs.collect { p ->
-                if (!restoredInitialLook) {
+            combine(repository.prefs, allLooks) { p, looks -> p to looks }.collect { (p, looks) ->
+                if (!restoredInitialLook && (looks.size > 1 || p.lastLookId == LutCatalog.ORIGINAL_ID || p.lastLookId == "cine_rec709")) {
                     restoredInitialLook = true
-                    LutCatalog.findById(p.lastLookId)?.let { selectLook(it, persist = false) }
-                        ?: selectLook(LutCatalog.defaultLook, persist = false)
+                    val found = looks.find { it.id == p.lastLookId } ?: LutCatalog.neutralLook
+                    selectLook(found, persist = false)
                 }
                 if (_uiState.value.manualSettings.stabilizationMode != p.stabilizationMode) {
                     val updated = _uiState.value.manualSettings.copy(stabilizationMode = p.stabilizationMode)
@@ -221,6 +236,20 @@ class CineLutViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun refreshCapturedPhotos(autoLoadLatestIntoStudio: Boolean = false) {
+        viewModelScope.launch {
+            val list = MediaOutputHelper.queryOwnCapturedPhotos(getApplication())
+            _capturedPhotos.value = list
+            if (autoLoadLatestIntoStudio && _uiState.value.studioBitmap == null) {
+                val targetUri = _uiState.value.lastSavedUri?.takeIf { _uiState.value.lastSavedMimeType.startsWith("image/") }
+                    ?: list.firstOrNull()?.uri
+                if (targetUri != null) {
+                    loadStudioPhoto(targetUri, navigateToStudio = false)
+                }
+            }
+        }
+    }
+
     fun buildGlParams(p: CameraPrefs): GlRenderParams {
         val state = _uiState.value
         val look = state.activeLook
@@ -252,9 +281,16 @@ class CineLutViewModel(application: Application) : AndroidViewModel(application)
     fun navigateTo(screen: AppScreen) {
         cancelSelfTimer()
         _uiState.update { it.copy(currentScreen = screen, activeDial = ActiveDial.NONE) }
-        if (screen == AppScreen.LUT_LIBRARY) {
-            prewarmThumbnails(allLooks.value)
+        when (screen) {
+            AppScreen.LUT_LIBRARY -> prewarmThumbnails(allLooks.value)
+            AppScreen.GALLERY_STUDIO -> refreshCapturedPhotos(autoLoadLatestIntoStudio = true)
+            else -> Unit
         }
+    }
+
+    fun openNewRecipeBuilder() {
+        selectLook(LutCatalog.neutralLook, persist = false)
+        navigateTo(AppScreen.RECIPE_EDITOR)
     }
 
     fun navigateBack() {
@@ -280,12 +316,16 @@ class CineLutViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun setCarouselCategory(cat: LookCategory) {
-        _uiState.update { it.copy(activeCategory = cat) }
+    fun setCarouselListFilter(listId: Long?) {
+        _uiState.update { it.copy(activeListId = listId, activeCategory = LookCategory.ALL) }
     }
 
     fun setLibraryCategory(cat: LookCategory) {
-        _uiState.update { it.copy(libraryCategory = cat) }
+        _uiState.update { it.copy(libraryCategory = cat, libraryListId = null) }
+    }
+
+    fun setLibraryListFilter(listId: Long?) {
+        _uiState.update { it.copy(libraryListId = listId, libraryCategory = LookCategory.ALL) }
     }
 
     fun setLibraryQuery(query: String) {
@@ -301,25 +341,24 @@ class CineLutViewModel(application: Application) : AndroidViewModel(application)
             grainSize = look.grainSize
         )
         _uiState.update { it.copy(activeLook = look, adjustments = adj) }
-        if (persist && look.recipeDbId == null) {
+        if (persist) {
             viewModelScope.launch { repository.saveLastLook(look.id) }
         }
         lastBakedSig = adj.bakedSignature()
         rebuildLutStrip(look, adj, debounceMs = 0L)
     }
 
-    /** Changes the base film simulation inside the Recipe Studio without wiping current adjustments. */
     fun switchBaseLookPreservingEdits(newBase: FilmLook) {
         val cur = _uiState.value
         val nextLook = if (cur.activeLook.recipeDbId != null) {
-            // Keep editing recipe metadata, just swap its underlying base look
             newBase.copy(
                 id = cur.activeLook.id,
                 name = cur.activeLook.name,
                 shortCode = cur.activeLook.shortCode,
                 recipeDbId = cur.activeLook.recipeDbId,
                 baseLookId = newBase.id,
-                category = LookCategory.USER_RECIPE
+                category = LookCategory.USER_RECIPE,
+                listId = cur.activeLook.listId
             )
         } else {
             newBase
@@ -407,6 +446,32 @@ class CineLutViewModel(application: Application) : AndroidViewModel(application)
         repository.updateBakeLut(next)
         showToast(if (next) "وضع الحفظ: الفلتر مدمج في الصورة" else "وضع المعاينة فقط: حفظ الصورة الأصلية نظيفة")
     }
+
+    fun setProcessingEngine(engine: ProcessingEngine) = viewModelScope.launch {
+        repository.updateProcessingEngine(engine)
+        showToast(
+            if (engine == ProcessingEngine.GPU) "محرك معالجة الصور: GPU (سريع مع بديل CPU تلقائي)"
+            else "محرك معالجة الصور: CPU (احتياطي)"
+        )
+    }
+
+    private suspend fun bakeBitmapWithSelectedEngine(
+        source: Bitmap,
+        look: FilmLook,
+        adj: RecipeAdjustments
+    ): Bitmap = withContext(Dispatchers.Default) {
+        if (prefs.value.processingEngine == ProcessingEngine.GPU) {
+            val gpuBaked = GpuPhotoBaker.applyLook(source, look, adj)
+            if (gpuBaked != null) return@withContext gpuBaked
+        }
+        val target = if (source.isMutable && source.config == Bitmap.Config.ARGB_8888) {
+            source
+        } else {
+            source.copy(Bitmap.Config.ARGB_8888, true)
+        }
+        LutMath.applyLookToBitmap(target, look, adj)
+    }
+
     fun toggleSaveRaw() = viewModelScope.launch {
         val next = !prefs.value.saveRawDng
         cameraController.setRawEnabled(next)
@@ -414,20 +479,15 @@ class CineLutViewModel(application: Application) : AndroidViewModel(application)
         showToast(if (next) "تم تفعيل حفظ RAW (DNG) فوراً" else "تم إيقاف RAW (DNG)")
     }
 
-    fun setZoomRatio(zoom: Float) {
-        cameraController.setZoomRatio(zoom)
-    }
+    fun setZoomRatio(zoom: Float) = cameraController.setZoomRatio(zoom)
 
     fun focusAndMeterAt(normX: Float, normY: Float) {
-        if (isCameraLive.value) {
-            cameraController.focusAndMeterAt(normX, normY)
-        }
+        if (isCameraLive.value) cameraController.focusAndMeterAt(normX, normY)
     }
+
     fun toggleAeAfLock() {
         val next = !_uiState.value.manualSettings.aeAfLocked
-        _uiState.update {
-            it.copy(manualSettings = it.manualSettings.copy(aeAfLocked = next))
-        }
+        _uiState.update { it.copy(manualSettings = it.manualSettings.copy(aeAfLocked = next)) }
         cameraController.setAeAfLock(next)
         showToast(if (next) "تم قفل التعريض والفوكس (AE/AF)" else "تم فك قفل AE/AF")
     }
@@ -453,9 +513,7 @@ class CineLutViewModel(application: Application) : AndroidViewModel(application)
     fun cancelSelfTimer() {
         selfTimerJob?.cancel()
         selfTimerJob = null
-        if (_uiState.value.timerCountdown != 0) {
-            _uiState.update { it.copy(timerCountdown = 0) }
-        }
+        if (_uiState.value.timerCountdown != 0) _uiState.update { it.copy(timerCountdown = 0) }
     }
 
     fun toggleRecordAudio() = viewModelScope.launch { repository.updateRecordAudio(!prefs.value.recordAudio) }
@@ -466,26 +524,65 @@ class CineLutViewModel(application: Application) : AndroidViewModel(application)
     fun toggleZebras() = viewModelScope.launch {
         val next = !prefs.value.showZebras
         repository.updateShowZebras(next)
-        if (next && prefs.value.showFalseColor) {
-            repository.updateShowFalseColor(false)
-        }
+        if (next && prefs.value.showFalseColor) repository.updateShowFalseColor(false)
     }
 
     fun toggleFalseColor() = viewModelScope.launch {
         val next = !prefs.value.showFalseColor
         repository.updateShowFalseColor(next)
-        if (next && prefs.value.showZebras) {
-            repository.updateShowZebras(false)
-        }
+        if (next && prefs.value.showZebras) repository.updateShowZebras(false)
     }
+
     fun setGridMode(g: GridMode) = viewModelScope.launch { repository.updateGridMode(g) }
     fun setAspectGuide(a: AspectGuide) = viewModelScope.launch { repository.updateAspectGuide(a) }
-    fun setVideoProfile(profile: VideoProfile) {
-        updateManualSettings { it.copy(videoProfile = profile) }
+    fun setVideoProfile(profile: VideoProfile) = updateManualSettings { it.copy(videoProfile = profile) }
+
+    // ---- Custom Filter Lists ----
+    fun createFilterList(name: String, colorHex: Long, onCreated: ((Long) -> Unit)? = null) {
+        val clean = name.trim()
+        if (clean.isEmpty()) return
+        viewModelScope.launch {
+            val id = repository.createFilterList(clean, colorHex)
+            showToast("تم إنشاء قائمة «$clean»")
+            onCreated?.invoke(id)
+        }
+    }
+
+    fun renameFilterList(id: Long, name: String, colorHex: Long) {
+        val clean = name.trim()
+        if (clean.isEmpty()) return
+        viewModelScope.launch {
+            repository.renameFilterList(id, clean, colorHex)
+            showToast("تم تحديث القائمة «$clean»")
+        }
+    }
+
+    fun deleteFilterList(id: Long) {
+        viewModelScope.launch {
+            repository.deleteFilterList(id)
+            if (_uiState.value.activeListId == id) _uiState.update { it.copy(activeListId = null) }
+            if (_uiState.value.libraryListId == id) _uiState.update { it.copy(libraryListId = null) }
+            showToast("تم حذف القائمة وبقيت الفلاتر في «الكل»")
+        }
+    }
+
+    fun moveLookToList(look: FilmLook, listId: Long?) {
+        viewModelScope.launch {
+            when {
+                look.recipeDbId != null -> repository.moveRecipeToList(look.recipeDbId, listId)
+                look.cubeDbId != null -> repository.moveLutToList(look.cubeDbId, listId)
+                else -> return@launch
+            }
+            if (_uiState.value.activeLook.id == look.id) {
+                _uiState.update { it.copy(activeLook = it.activeLook.copy(listId = listId)) }
+            }
+            val listName = if (listId == null) "بدون قائمة" else filterLists.value.find { it.id == listId }?.name ?: "القائمة"
+            showToast("نُقل «${look.name}» إلى $listName")
+        }
     }
 
     // ---- Save / Update / Delete Custom Recipe & Export .cube ----
-    fun saveCurrentAsRecipe(name: String, overwriteId: Long? = null) {
+    fun saveCurrentAsRecipe(name: String, overwriteId: Long? = null, listId: Long? = null) {
         val clean = name.trim()
         if (clean.isEmpty()) return
         val look = _uiState.value.activeLook
@@ -518,18 +615,16 @@ class CineLutViewModel(application: Application) : AndroidViewModel(application)
                 shadowSat = adj.shadowSat,
                 highlightHue = adj.highlightHue,
                 highlightSat = adj.highlightSat,
-                hslSerialized = adj.hueBands.serialize()
+                hslSerialized = adj.hueBands.serialize(),
+                listId = listId
             )
             val savedId = repository.saveRecipe(entity)
-            if (overwriteId != null) {
-                showToast("تم تحديث الوصفة «$clean»")
-            } else {
-                val newLook = entity.copy(id = savedId).toFilmLook(
-                    importedLuts.value.map { it.toFilmLook() }
-                )
-                _uiState.update { it.copy(activeLook = newLook) }
-                showToast("تم حفظ الوصفة «$clean»")
-            }
+            val newLook = entity.copy(id = savedId).toFilmLook(
+                importedLuts.value.map { it.toFilmLook() }
+            )
+            _uiState.update { it.copy(activeLook = newLook) }
+            requestThumbnail(newLook)
+            showToast(if (overwriteId != null) "تم تحديث الوصفة «$clean»" else "تم حفظ الوصفة «$clean»")
         }
     }
 
@@ -544,13 +639,9 @@ class CineLutViewModel(application: Application) : AndroidViewModel(application)
                 LutMath.buildExportCubeTable(title = title, look = look, adj = adj, exportSize = 33)
             }
             val (uri, filename) = MediaOutputHelper.saveCubeToDownloads(ctx, title) { out ->
-                com.example.lut.CubeLutExporter.writeToStream(cubeData, out)
+                CubeLutExporter.writeToStream(cubeData, out)
             }
-            if (uri != null) {
-                showToast("تم تصدير $filename في Downloads/CineLUT")
-            } else {
-                showToast("تعذر تصدير ملف .cube")
-            }
+            showToast(if (uri != null) "تم تصدير $filename في Downloads/CineLUT" else "تعذر تصدير ملف .cube")
             onDone(uri, filename)
         }
     }
@@ -565,17 +656,36 @@ class CineLutViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    // ---- Import / Delete .cube 3D LUT ----
-    fun importCubeFile(uri: Uri, fallbackName: String) {
+    // ---- Import / Delete .cube 3D LUT (single or batch) ----
+    fun importCubeFile(uri: Uri, fallbackName: String, targetListId: Long? = null) {
+        importMultipleCubeFiles(listOf(uri to fallbackName), targetListId)
+    }
+
+    fun importMultipleCubeFiles(items: List<Pair<Uri, String>>, targetListId: Long? = null) {
+        if (items.isEmpty()) return
         viewModelScope.launch {
-            val result = repository.importCubeLut(uri, fallbackName)
-            result.onSuccess { entity ->
-                val look = entity.toFilmLook()
-                selectLook(look)
-                requestThumbnail(look)
-                showToast("تم استيراد LUT: ${entity.name}")
-            }.onFailure { err ->
-                showToast(err.message ?: "تعذر قراءة ملف .cube")
+            var okCount = 0
+            var lastLook: FilmLook? = null
+            var lastError: String? = null
+            for ((uri, fallbackName) in items) {
+                val res = repository.importCubeLut(uri, fallbackName, targetListId)
+                res.onSuccess { entity ->
+                    okCount++
+                    val look = entity.toFilmLook()
+                    lastLook = look
+                    requestThumbnail(look)
+                }.onFailure { err ->
+                    lastError = err.message
+                }
+            }
+            if (okCount > 0) {
+                lastLook?.let { selectLook(it) }
+                showToast(
+                    if (okCount == 1) "تم استيراد LUT: ${lastLook?.name}"
+                    else "تم استيراد $okCount ملفات .cube بنجاح"
+                )
+            } else {
+                showToast(lastError ?: "تعذر قراءة ملف .cube")
             }
         }
     }
@@ -583,6 +693,7 @@ class CineLutViewModel(application: Application) : AndroidViewModel(application)
     fun deleteImportedLut(entity: ImportedLutEntity) {
         viewModelScope.launch {
             repository.deleteImportedLut(entity)
+            LutMath.clearLutCache()
             if (_uiState.value.activeLook.id == "cube_${entity.id}") {
                 selectLook(LutCatalog.defaultLook)
             }
@@ -590,7 +701,7 @@ class CineLutViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    // ---- Photo Capture (with optional self-timer countdown) ----
+    // ---- Photo Capture (fast zero-copy raw save OR optimized in-place LUT bake + instant Studio sync) ----
     fun capturePhoto(fallbackSnapshotProvider: (((Bitmap) -> Unit) -> Unit)? = null) {
         if (_uiState.value.isProcessingCapture) return
         if (_uiState.value.timerCountdown > 0) {
@@ -601,11 +712,7 @@ class CineLutViewModel(application: Application) : AndroidViewModel(application)
         val timerSec = _uiState.value.selfTimerMode.seconds
         if (timerSec > 0) {
             selfTimerJob = viewModelScope.launch {
-                val tone = try {
-                    ToneGenerator(AudioManager.STREAM_MUSIC, 65)
-                } catch (_: Exception) {
-                    null
-                }
+                val tone = try { ToneGenerator(AudioManager.STREAM_MUSIC, 65) } catch (_: Exception) { null }
                 try {
                     for (rem in timerSec downTo 1) {
                         _uiState.update { it.copy(timerCountdown = rem) }
@@ -614,8 +721,7 @@ class CineLutViewModel(application: Application) : AndroidViewModel(application)
                                 if (rem == 1) ToneGenerator.TONE_PROP_BEEP2 else ToneGenerator.TONE_PROP_BEEP,
                                 if (rem == 1) 180 else 90
                             )
-                        } catch (_: Exception) {
-                        }
+                        } catch (_: Exception) {}
                         delay(1000L)
                     }
                 } finally {
@@ -638,37 +744,65 @@ class CineLutViewModel(application: Application) : AndroidViewModel(application)
         val look = _uiState.value.activeLook
         val adj = _uiState.value.adjustments
         val bake = prefs.value.bakeLutOnCapture
+        val needsPixelBake = bake && !(look.isNeutralBaseline && adj.isDefault)
         val saveRaw = prefs.value.saveRawDng && (activeLens.value?.supportsRaw == true)
 
         if (isCameraLive.value) {
             cameraController.capturePhoto(
                 saveRaw = saveRaw,
-                onJpegReady = { bmp ->
-                    viewModelScope.launch {
-                        if (bmp != null) {
-                            val finalBmp = if (bake) LutMath.applyLookToBitmap(bmp, look, adj) else bmp
-                            val uri = MediaOutputHelper.saveJpegToGallery(ctx, finalBmp, look.shortCode)
-                            val thumb = createMiniThumb(finalBmp)
-                            if (finalBmp !== bmp) bmp.recycle()
-                            _uiState.update {
-                                it.copy(
-                                    isProcessingCapture = false,
-                                    lastSavedThumbnail = thumb,
-                                    lastSavedUri = uri ?: it.lastSavedUri,
-                                    lastSavedMimeType = "image/jpeg"
-                                )
-                            }
-                            showToast(
-                                when {
-                                    uri == null -> "تعذر حفظ الصورة"
-                                    saveRaw -> ctx.getString(R.string.saved_photo_raw_toast)
-                                    else -> ctx.getString(R.string.saved_photo_toast)
-                                }
-                            )
+                onJpegReady = { jpegBytes, fallbackRot ->
+                    // Release shutter immediately once sensor frame arrives so shooting feels instant!
+                    _uiState.update { it.copy(isProcessingCapture = false, isSavingInBackground = true) }
+                    if (jpegBytes == null || jpegBytes.isEmpty()) {
+                        _uiState.update { it.copy(isSavingInBackground = false) }
+                        showToast("فشل التقاط الصورة")
+                        return@capturePhoto
+                    }
+                    viewModelScope.launch(Dispatchers.IO) {
+                        val savedUri: Uri?
+                        val studioPreview: Bitmap?
+                        val miniThumb: Bitmap?
+
+                        if (!needsPixelBake) {
+                            // Fast zero-copy path: ~25-60ms!
+                            savedUri = MediaOutputHelper.saveRawJpegBytesToGallery(ctx, jpegBytes, look.shortCode)
+                            studioPreview = cameraController.decodeJpegWithOrientation(jpegBytes, fallbackRot, maxSide = 1600)
+                            miniThumb = studioPreview?.let { createMiniThumb(it) }
                         } else {
-                            _uiState.update { it.copy(isProcessingCapture = false) }
-                            showToast("فشل التقاط الصورة")
+                            // GPU offscreen bake (with automatic CPU fallback) or CPU bake based on Settings
+                            val decoded = cameraController.decodeJpegWithOrientation(jpegBytes, fallbackRot, maxSide = 0)
+                            if (decoded != null) {
+                                val baked = bakeBitmapWithSelectedEngine(decoded, look, adj)
+                                savedUri = MediaOutputHelper.saveJpegToGallery(ctx, baked, look.shortCode, quality = 92)
+                                studioPreview = downscaleForStudio(baked, maxSide = 1600)
+                                miniThumb = createMiniThumb(studioPreview)
+                                if (baked !== studioPreview && baked !== decoded) baked.recycle()
+                                if (decoded !== studioPreview && decoded !== baked) decoded.recycle()
+                            } else {
+                                savedUri = null
+                                studioPreview = null
+                                miniThumb = null
+                            }
                         }
+
+                        _uiState.update {
+                            it.copy(
+                                isSavingInBackground = false,
+                                lastSavedThumbnail = miniThumb ?: it.lastSavedThumbnail,
+                                lastSavedUri = savedUri ?: it.lastSavedUri,
+                                lastSavedMimeType = "image/jpeg",
+                                studioBitmap = studioPreview ?: it.studioBitmap,
+                                studioPhotoUri = savedUri ?: it.studioPhotoUri
+                            )
+                        }
+                        if (savedUri != null) refreshCapturedPhotos()
+                        showToast(
+                            when {
+                                savedUri == null -> "تعذر حفظ الصورة"
+                                saveRaw -> ctx.getString(R.string.saved_photo_raw_toast)
+                                else -> ctx.getString(R.string.saved_photo_toast)
+                            }
+                        )
                     }
                 },
                 onDngReady = { creator, image ->
@@ -688,30 +822,38 @@ class CineLutViewModel(application: Application) : AndroidViewModel(application)
             viewModelScope.launch {
                 val src = _referenceBitmap.value
                 if (src != null) {
-                    val out = if (bake) LutMath.applyLookToBitmap(src, look, adj) else src
-                    val uri = MediaOutputHelper.saveJpegToGallery(ctx, out, look.shortCode)
-                    val thumb = createMiniThumb(out)
+                    val out = if (needsPixelBake) bakeBitmapWithSelectedEngine(src, look, adj) else src
+                    val uri = MediaOutputHelper.saveJpegToGallery(ctx, out, look.shortCode, quality = 92)
+                    val studioBmp = downscaleForStudio(out, maxSide = 1600)
+                    val thumb = createMiniThumb(studioBmp)
+                    if (out !== src && out !== studioBmp) out.recycle()
                     _uiState.update {
                         it.copy(
                             isProcessingCapture = false,
                             lastSavedThumbnail = thumb,
                             lastSavedUri = uri ?: it.lastSavedUri,
-                            lastSavedMimeType = "image/jpeg"
+                            lastSavedMimeType = "image/jpeg",
+                            studioBitmap = studioBmp,
+                            studioPhotoUri = uri ?: it.studioPhotoUri
                         )
                     }
+                    if (uri != null) refreshCapturedPhotos()
                     showToast(if (uri != null) "تم حفظ لقطة المعاينة (${look.shortCode})" else "تعذر الحفظ")
                 } else if (fallbackSnapshotProvider != null) {
                     fallbackSnapshotProvider { bmp ->
                         viewModelScope.launch {
-                            val uri = MediaOutputHelper.saveJpegToGallery(ctx, bmp, look.shortCode)
+                            val uri = MediaOutputHelper.saveJpegToGallery(ctx, bmp, look.shortCode, quality = 92)
                             _uiState.update {
                                 it.copy(
                                     isProcessingCapture = false,
                                     lastSavedThumbnail = createMiniThumb(bmp),
                                     lastSavedUri = uri ?: it.lastSavedUri,
-                                    lastSavedMimeType = "image/jpeg"
+                                    lastSavedMimeType = "image/jpeg",
+                                    studioBitmap = bmp,
+                                    studioPhotoUri = uri ?: it.studioPhotoUri
                                 )
                             }
+                            if (uri != null) refreshCapturedPhotos()
                             showToast(ctx.getString(R.string.saved_photo_toast))
                         }
                     }
@@ -722,7 +864,7 @@ class CineLutViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    // ---- Video Recording (TRUE Baked-LUT GPU Encoding OR Clean Monitor-Only!) ----
+    // ---- Video Recording ----
     fun toggleVideoRecording(glView: com.example.lut.LutGlView? = null) {
         if (!isCameraLive.value) {
             showToast("شغّل الكاميرا الحقيقية أولاً لتسجيل الفيديو")
@@ -761,21 +903,12 @@ class CineLutViewModel(application: Application) : AndroidViewModel(application)
         }
 
         val profile = _uiState.value.manualSettings.videoProfile
-        val bake = prefs.value.bakeLutOnCapture
+        val bake = prefs.value.bakeLutOnCapture && !(_uiState.value.activeLook.isNeutralBaseline && _uiState.value.adjustments.isDefault)
         if (bake && glView != null) {
             val outFile = MediaOutputHelper.createTempVideoFile(ctx)
             val cfg = cameraController.getVideoOutputConfig(profile)
-            // Keep preview/encode dimensions crisp & matching device orientation
-            val encW = if (cfg.orientationHintDeg == 90 || cfg.orientationHintDeg == 270) {
-                min(cfg.height, 1080)
-            } else {
-                min(cfg.width, 1920)
-            }
-            val encH = if (cfg.orientationHintDeg == 90 || cfg.orientationHintDeg == 270) {
-                min(cfg.width, 1920)
-            } else {
-                min(cfg.height, 1080)
-            }
+            val encW = if (cfg.orientationHintDeg == 90 || cfg.orientationHintDeg == 270) min(cfg.height, 1080) else min(cfg.width, 1920)
+            val encH = if (cfg.orientationHintDeg == 90 || cfg.orientationHintDeg == 270) min(cfg.width, 1920) else min(cfg.height, 1080)
             glView.startBakedVideoEncoding(
                 outputFile = outFile,
                 width = encW,
@@ -784,9 +917,7 @@ class CineLutViewModel(application: Application) : AndroidViewModel(application)
                 bitrate = 18_000_000,
                 orientationHintDeg = 0,
                 recordAudio = prefs.value.recordAudio,
-                onAudioLevel = { lvl ->
-                    _uiState.update { it.copy(audioLevel = lvl) }
-                }
+                onAudioLevel = { lvl -> _uiState.update { it.copy(audioLevel = lvl) } }
             ) { ok ->
                 viewModelScope.launch {
                     if (ok) {
@@ -794,7 +925,6 @@ class CineLutViewModel(application: Application) : AndroidViewModel(application)
                         _uiState.update { it.copy(isBakedVideoRecording = true) }
                         showToast("تسجيل فيديو بالفلتر مدمجاً (GPU LUT)")
                     } else {
-                        // Graceful fallback to clean MediaRecorder if encoder rejects codec surface
                         cameraController.startCleanVideoRecording(prefs.value.recordAudio, profile)
                         showToast("تم التبديل للتسجيل النظيف (معاينة LUT حية)")
                     }
@@ -802,14 +932,18 @@ class CineLutViewModel(application: Application) : AndroidViewModel(application)
             }
         } else {
             val started = cameraController.startCleanVideoRecording(prefs.value.recordAudio, profile)
-            if (started != null) {
-                showToast("تسجيل فيديو نظيف (معاينة LUT فقط)")
-            }
+            if (started != null) showToast("تسجيل فيديو نظيف")
         }
     }
 
     // ---- Gallery Studio ----
     fun loadStudioPhoto(uri: Uri, navigateToStudio: Boolean = true) {
+        _uiState.update {
+            it.copy(
+                studioIsLoading = true,
+                currentScreen = if (navigateToStudio) AppScreen.GALLERY_STUDIO else it.currentScreen
+            )
+        }
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val ctx = getApplication<Application>()
@@ -831,15 +965,17 @@ class CineLutViewModel(application: Application) : AndroidViewModel(application)
                     @Suppress("DEPRECATION")
                     MediaStore.Images.Media.getBitmap(ctx.contentResolver, uri)
                 }
-                val mutable = if (raw.config == Bitmap.Config.ARGB_8888) raw
+                val bmp = if (raw.config == Bitmap.Config.ARGB_8888) raw
                 else raw.copy(Bitmap.Config.ARGB_8888, false)
                 _uiState.update {
                     it.copy(
-                        studioBitmap = mutable,
-                        currentScreen = if (navigateToStudio) AppScreen.GALLERY_STUDIO else it.currentScreen
+                        studioBitmap = bmp,
+                        studioPhotoUri = uri,
+                        studioIsLoading = false
                     )
                 }
             } catch (_: Exception) {
+                _uiState.update { it.copy(studioIsLoading = false) }
                 showToast("تعذر تحميل الصورة المختارة")
             }
         }
@@ -853,12 +989,20 @@ class CineLutViewModel(application: Application) : AndroidViewModel(application)
         val look = _uiState.value.activeLook
         val adj = _uiState.value.adjustments
         viewModelScope.launch {
-            val graded = LutMath.applyLookToBitmap(src, look, adj)
-            val uri = MediaOutputHelper.saveJpegToGallery(ctx, graded, "STUDIO_${look.shortCode}", 96)
+            val graded = bakeBitmapWithSelectedEngine(src, look, adj)
+            val uri = MediaOutputHelper.saveJpegToGallery(ctx, graded, "STUDIO_${look.shortCode}", 94)
             val thumb = createMiniThumb(graded)
             if (graded !== src) graded.recycle()
-            _uiState.update { it.copy(studioIsExporting = false, lastSavedThumbnail = thumb) }
-            showToast(if (uri != null) "تم تصدير الصورة المعدّلة بدقة كاملة" else "فشل التصدير")
+            _uiState.update {
+                it.copy(
+                    studioIsExporting = false,
+                    lastSavedThumbnail = thumb,
+                    lastSavedUri = uri ?: it.lastSavedUri,
+                    lastSavedMimeType = "image/jpeg"
+                )
+            }
+            if (uri != null) refreshCapturedPhotos()
+            showToast(if (uri != null) "تم حفظ النسخة المعدّلة بنجاح" else "فشل التصدير")
         }
     }
 
@@ -882,6 +1026,18 @@ class CineLutViewModel(application: Application) : AndroidViewModel(application)
                 }
             }
         }
+    }
+
+    private fun downscaleForStudio(src: Bitmap, maxSide: Int): Bitmap {
+        val largest = maxOf(src.width, src.height)
+        if (largest <= maxSide) return src.copy(Bitmap.Config.ARGB_8888, false)
+        val scale = maxSide.toFloat() / largest
+        return Bitmap.createScaledBitmap(
+            src,
+            (src.width * scale).toInt().coerceAtLeast(1),
+            (src.height * scale).toInt().coerceAtLeast(1),
+            true
+        )
     }
 
     private fun createMiniThumb(src: Bitmap): Bitmap {

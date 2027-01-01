@@ -5,13 +5,11 @@
     <string name="lut_baked">مدمج</string>
     <string name="lut_monitor">معاينة</string>
     <string name="category_all">الكل</string>
-    <string name="category_fuji_color">Fuji ألوان</string>
-    <string name="category_fuji_bw">Fuji أبيض وأسود</string>
-    <string name="category_cinema">سينما</string>
+    <string name="category_neutral">أصلي</string>
     <string name="category_recipes">وصفاتي</string>
     <string name="category_cube">.cube</string>
     <string name="grant_camera_title">تفعيل الكاميرا المباشرة</string>
-    <string name="grant_camera_body">تتم معالجة جميع الفلاتر على جهازك لحظياً عبر GPU. يمكنك أيضاً تجربة جميع فلاتر Fujifilm والسينما الآن على الصورة المرجعية.</string>
+    <string name="grant_camera_body">استورد ملفات .cube الخاصة بك أو ابنِ وصفاتك اللونية ونظّمها في قوائم مخصصة، وتُعالج لحظياً عبر GPU بدون إنترنت.</string>
     <string name="grant_camera_button">تشغيل الكاميرا</string>
     <string name="reference_mode_badge">معاينة مرجعية</string>
     <string name="saved_photo_toast">تم حفظ الصورة في معرض الصور</string>
@@ -20,11 +18,11 @@
     <string name="import_cube">استيراد .cube</string>
     <string name="save_recipe">حفظ كوصفة</string>
     <string name="reset_adjustments">إعادة ضبط</string>
-    <string name="lut_library_title">مكتبة الفلاتر والمحاكاة</string>
+    <string name="lut_library_title">مكتبة الفلاتر والقوائم</string>
     <string name="gallery_studio_title">استوديو تعديل الصور</string>
-    <string name="pick_photo_prompt">اختر صورة من المعرض لتطبيق فلاتر Fujifilm والسينما عليها بدقة كاملة</string>
+    <string name="pick_photo_prompt">اختر صورة من المعرض أو من لقطاتك لتطبيق فلاترك عليها بدقة كاملة</string>
     <string name="pick_photo_button">اختيار صورة</string>
     <string name="export_photo_button">حفظ النسخة المعدّلة</string>
     <string name="settings_title">إعدادات الكاميرا والأداة</string>
-    <string name="recipe_editor_title">محرر الوصفة اللونية</string>
+    <string name="recipe_editor_title">صانع الوصفات</string>
 </resources>

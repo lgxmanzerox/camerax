@@ -328,7 +328,7 @@ class LutGlRenderer(
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
 
         if (!hasLutTexture) {
-            val neutral = LutMath.buildLutStripBitmap(LutCatalog.findById("cine_rec709")!!, 16)
+            val neutral = LutMath.buildLutStripBitmap(LutCatalog.neutralLook, 16)
             uploadLutBitmap(neutral, 16)
             neutral.recycle()
         }

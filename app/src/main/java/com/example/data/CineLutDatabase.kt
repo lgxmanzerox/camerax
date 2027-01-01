@@ -13,12 +13,33 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 
 @Dao
+interface FilterListDao {
+    @Query("SELECT * FROM filter_lists ORDER BY createdAt ASC")
+    fun getAllLists(): Flow<List<FilterListEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertList(list: FilterListEntity): Long
+
+    @Query("UPDATE filter_lists SET name = :name, colorHex = :colorHex WHERE id = :id")
+    suspend fun updateList(id: Long, name: String, colorHex: Long)
+
+    @Query("DELETE FROM filter_lists WHERE id = :id")
+    suspend fun deleteListById(id: Long)
+}
+
+@Dao
 interface FilmRecipeDao {
     @Query("SELECT * FROM film_recipes ORDER BY createdAt DESC")
     fun getAllRecipes(): Flow<List<FilmRecipeEntity>>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertRecipe(recipe: FilmRecipeEntity): Long
+
+    @Query("UPDATE film_recipes SET listId = :listId WHERE id = :id")
+    suspend fun moveRecipeToList(id: Long, listId: Long?)
+
+    @Query("UPDATE film_recipes SET listId = NULL WHERE listId = :listId")
+    suspend fun clearListFromRecipes(listId: Long)
 
     @Query("DELETE FROM film_recipes WHERE id = :id")
     suspend fun deleteRecipeById(id: Long)
@@ -32,16 +53,23 @@ interface ImportedLutDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertImportedLut(lut: ImportedLutEntity): Long
 
+    @Query("UPDATE imported_luts SET listId = :listId WHERE id = :id")
+    suspend fun moveLutToList(id: Long, listId: Long?)
+
+    @Query("UPDATE imported_luts SET listId = NULL WHERE listId = :listId")
+    suspend fun clearListFromLuts(listId: Long)
+
     @Query("DELETE FROM imported_luts WHERE id = :id")
     suspend fun deleteImportedLutById(id: Long)
 }
 
 @Database(
-    entities = [FilmRecipeEntity::class, ImportedLutEntity::class],
-    version = 2,
+    entities = [FilterListEntity::class, FilmRecipeEntity::class, ImportedLutEntity::class],
+    version = 3,
     exportSchema = false
 )
 abstract class CineLutDatabase : RoomDatabase() {
+    abstract fun filterListDao(): FilterListDao
     abstract fun filmRecipeDao(): FilmRecipeDao
     abstract fun importedLutDao(): ImportedLutDao
 
@@ -64,13 +92,30 @@ abstract class CineLutDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS filter_lists (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        name TEXT NOT NULL,
+                        colorHex INTEGER NOT NULL DEFAULT 4294942748,
+                        createdAt INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("ALTER TABLE film_recipes ADD COLUMN listId INTEGER DEFAULT NULL")
+                db.execSQL("ALTER TABLE imported_luts ADD COLUMN listId INTEGER DEFAULT NULL")
+            }
+        }
+
         fun getInstance(context: Context): CineLutDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
                     context.applicationContext,
                     CineLutDatabase::class.java,
                     "cinelut_local.db"
-                ).addMigrations(MIGRATION_1_2).build().also { INSTANCE = it }
+                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3).build().also { INSTANCE = it }
             }
         }
     }

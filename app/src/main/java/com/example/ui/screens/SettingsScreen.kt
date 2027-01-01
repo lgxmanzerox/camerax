@@ -60,6 +60,7 @@ import com.example.camera.VideoProfile
 import com.example.data.AspectGuide
 import com.example.data.GridMode
 import com.example.data.PeakingColor
+import com.example.data.ProcessingEngine
 import com.example.ui.CineLutViewModel
 import com.example.ui.theme.CineAmber
 import com.example.ui.theme.CineBackground
@@ -155,6 +156,30 @@ fun SettingsScreen(
                 onCheckedChange = { viewModel.toggleBakeLut() },
                 testTag = "setting_bake_lut"
             )
+
+            OptionGroupCard(title = "محرك معالجة الفلاتر للصور (GPU / CPU)") {
+                Text(
+                    text = if (prefs.processingEngine == ProcessingEngine.GPU)
+                        "يستخدم معالج الرسوميات GPU للدمج السريع والأقل حرارة، مع التحويل التلقائي لـ CPU عند تجاوز حدود الدقة."
+                    else
+                        "يستخدم المعالج CPU مباشرةً للدمج الاحتياطي (أبطأ، لكنه يعمل في كل الحالات).",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = CineTextSecondary
+                )
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    ProcessingEngine.entries.forEach { engine ->
+                        ChoiceChip(
+                            label = engine.labelAr,
+                            selected = prefs.processingEngine == engine,
+                            onClick = { viewModel.setProcessingEngine(engine) },
+                            testTag = "setting_engine_${engine.name.lowercase()}"
+                        )
+                    }
+                }
+            }
 
             ToggleSettingRow(
                 title = "حفظ نسخة RAW (DNG) مع JPEG",
@@ -458,9 +483,15 @@ private fun OptionGroupCard(title: String, content: @Composable () -> Unit) {
 }
 
 @Composable
-private fun ChoiceChip(label: String, selected: Boolean, onClick: () -> Unit) {
+private fun ChoiceChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    testTag: String? = null
+) {
     Box(
         modifier = Modifier
+            .let { if (testTag != null) it.testTag(testTag) else it }
             .minimumInteractiveComponentSize()
             .clip(RoundedCornerShape(10.dp))
             .background(if (selected) CineAmber else CineSurfaceElevated)

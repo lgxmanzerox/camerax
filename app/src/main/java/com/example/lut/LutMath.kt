@@ -25,6 +25,16 @@ object LutMath {
 
     const val DEFAULT_LUT_SIZE = 32 // 1024 x 32 RGBA strip (32³ = 32,768 nodes, smooth gradients with zero banding)
 
+    @Volatile
+    private var cachedLutKey: String = ""
+    @Volatile
+    private var cachedLutData: CubeLutData? = null
+
+    fun clearLutCache() {
+        cachedLutKey = ""
+        cachedLutData = null
+    }
+
     /**
      * Evaluates a single RGB pixel (0..1) through the FilmLook's complete mathematical pipeline.
      */
@@ -220,7 +230,7 @@ object LutMath {
         val composed = if (cubeData == null) composeLookWithBakedEdits(look, recipeAdj) else look
         val hasPostEdits = cubeData != null && recipeAdj != null && recipeAdj.hasBakedColorEdits
         val postLook = if (hasPostEdits) {
-            composeLookWithBakedEdits(LutCatalog.findById("cine_rec709")!!.copy(shoulderRoll = 0f), recipeAdj)
+            composeLookWithBakedEdits(LutCatalog.neutralLook, recipeAdj)
         } else null
 
         val n = if (cubeData != null && cubeData.size in 8..33) {
@@ -282,10 +292,7 @@ object LutMath {
 
         if (rawCube != null) {
             if (recipeAdj == null || !recipeAdj.hasBakedColorEdits) return rawCube
-            val postLook = composeLookWithBakedEdits(
-                LutCatalog.findById("cine_rec709")!!.copy(shoulderRoll = 0f),
-                recipeAdj
-            )
+            val postLook = composeLookWithBakedEdits(LutCatalog.neutralLook, recipeAdj)
             val n = rawCube.size
             val outTbl = FloatArray(n * n * n * 3)
             val tmp = FloatArray(3)
@@ -388,29 +395,60 @@ object LutMath {
     }
 
     /**
-     * Applies a FilmLook + RecipeAdjustments to a Bitmap using parallel row slices.
+     * Applies a FilmLook + RecipeAdjustments to a Bitmap using parallel row slices,
+     * a cached 3D LUT table, a precomputed 256-entry 1D tone LUT, fast integer film grain,
+     * and in-place pixel writing (halves memory allocation and cuts capture save time dramatically).
      */
     suspend fun applyLookToBitmap(
         source: Bitmap,
         look: FilmLook,
         adj: RecipeAdjustments
     ): Bitmap = coroutineScope {
+        if (look.isNeutralBaseline && adj.isDefault) return@coroutineScope source
+
         val w = source.width
         val h = source.height
-        val srcPixels = IntArray(w * h)
-        source.getPixels(srcPixels, 0, w, 0, 0, w, h)
-        val dstPixels = IntArray(w * h)
+        val total = w * h
+        val pixels = IntArray(total)
+        source.getPixels(pixels, 0, w, 0, 0, w, h)
 
-        val lut = buildLutTable(look, defaultSize = 20, recipeAdj = adj)
+        val halationAmt = (look.halation + adj.halation).coerceIn(0f, 1f)
+        // Snapshot untouched source ONLY when halation spatial blur needs neighbor reads
+        val haloSrc = if (halationAmt > 0.005f) pixels.copyOf() else null
+
+        val lutKey = "${look.id}|${look.cubeFilePath ?: ""}|${adj.bakedSignature()}|17"
+        val lut = if (cachedLutKey == lutKey && cachedLutData != null) {
+            cachedLutData!!
+        } else {
+            val built = buildLutTable(look, defaultSize = 17, recipeAdj = adj)
+            cachedLutKey = lutKey
+            cachedLutData = built
+            built
+        }
+
         val intensity = adj.intensity.coerceIn(0f, 1f)
         val evMult = 2.0.pow(adj.exposureEv.toDouble()).toFloat()
-        val grainAmt = (look.grainIntensity + adj.grainIntensity).coerceIn(0f, 1f)
-        val resScale = (min(w, h).toFloat() / 1080f).coerceAtLeast(1f)
-        val grainCell = lerp(1.2f, 3.2f, (if (adj.grainIntensity != 0f) adj.grainSize else look.grainSize).coerceIn(0f, 1f)) * resScale
-        val halationAmt = (look.halation + adj.halation).coerceIn(0f, 1f)
-        val satOffset = adj.saturation
+        val hasEv = abs(adj.exposureEv) > 0.005f
+        val hasWb = abs(adj.wbRedShift) > 0.005f || abs(adj.wbBlueShift) > 0.005f
+        val hasTone = adj.contrast != 0f || adj.highlights != 0f || adj.shadows != 0f || adj.fade != 0f
+        val toneLut = if (hasTone) {
+            FloatArray(256) { i ->
+                applyToneCurve(i / 255f, adj.contrast, adj.highlights, adj.shadows, adj.fade)
+            }
+        } else null
 
-        val cores = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
+        val grainAmt = (look.grainIntensity + adj.grainIntensity).coerceIn(0f, 1f)
+        val hasGrain = grainAmt > 0.005f
+        val resScale = (min(w, h).toFloat() / 1080f).coerceAtLeast(1f)
+        val grainCell = (lerp(1.2f, 3.2f, (if (adj.grainIntensity != 0f) adj.grainSize else look.grainSize).coerceIn(0f, 1f)) * resScale).coerceAtLeast(1f)
+        val invGrainCell = 1f / grainCell
+        val satOffset = adj.saturation
+        val hasSatOrChrome = abs(satOffset) > 0.005f || adj.colorChrome > 0.005f
+        val sMult = (1f + satOffset).coerceIn(0f, 2f)
+        val fullLut = intensity >= 0.999f
+        val inv255 = 1f / 255f
+
+        val cores = Runtime.getRuntime().availableProcessors().coerceIn(2, 8)
         val sliceH = (h + cores - 1) / cores
         val haloOffset = max(2, min(w, h) / 240)
 
@@ -423,63 +461,60 @@ object LutMath {
                     val rowStart = y * w
                     val yUp = max(0, y - haloOffset) * w
                     val yDn = min(h - 1, y + haloOffset) * w
+                    val gy = (y * invGrainCell).toInt()
                     for (x in 0 until w) {
-                        val px = srcPixels[rowStart + x]
-                        val inR = ((px shr 16) and 0xFF) / 255f
-                        val inG = ((px shr 8) and 0xFF) / 255f
-                        val inB = (px and 0xFF) / 255f
+                        val px = pixels[rowStart + x]
+                        val inR = ((px shr 16) and 0xFF) * inv255
+                        val inG = ((px shr 8) and 0xFF) * inv255
+                        val inB = (px and 0xFF) * inv255
 
                         sampleCube(lut, inR, inG, inB, lutOut)
-                        var r = lerp(inR, lutOut[0], intensity)
-                        var g = lerp(inG, lutOut[1], intensity)
-                        var b = lerp(inB, lutOut[2], intensity)
+                        var r = if (fullLut) lutOut[0] else lerp(inR, lutOut[0], intensity)
+                        var g = if (fullLut) lutOut[1] else lerp(inG, lutOut[1], intensity)
+                        var b = if (fullLut) lutOut[2] else lerp(inB, lutOut[2], intensity)
 
-                        // Apply live recipe adjustments
-                        if (adj.exposureEv != 0f) {
+                        if (hasEv) {
                             r = (r * evMult).coerceIn(0f, 1f)
                             g = (g * evMult).coerceIn(0f, 1f)
                             b = (b * evMult).coerceIn(0f, 1f)
                         }
-                        if (adj.wbRedShift != 0f || adj.wbBlueShift != 0f) {
+                        if (hasWb) {
                             val pk = max(r, max(g, b))
-                            val hiProt = 1f - smoothstep(((pk - 0.78f) / 0.22f).coerceIn(0f, 1f)) * 0.72f
+                            val hiProt = 1f - smoothstep(((pk - 0.78f) * 4.545f).coerceIn(0f, 1f)) * 0.72f
                             r = (r * (1f + adj.wbRedShift * 0.14f * hiProt)).coerceIn(0f, 1f)
                             b = (b * (1f + adj.wbBlueShift * 0.14f * hiProt)).coerceIn(0f, 1f)
                         }
-                        if (adj.contrast != 0f || adj.highlights != 0f || adj.shadows != 0f || adj.fade != 0f) {
-                            r = applyToneCurve(r, adj.contrast, adj.highlights, adj.shadows, adj.fade)
-                            g = applyToneCurve(g, adj.contrast, adj.highlights, adj.shadows, adj.fade)
-                            b = applyToneCurve(b, adj.contrast, adj.highlights, adj.shadows, adj.fade)
+                        if (toneLut != null) {
+                            r = toneLut[(r * 255f).toInt().coerceIn(0, 255)]
+                            g = toneLut[(g * 255f).toInt().coerceIn(0, 255)]
+                            b = toneLut[(b * 255f).toInt().coerceIn(0, 255)]
                         }
-                        if (satOffset != 0f || adj.colorChrome > 0f) {
+                        if (hasSatOrChrome) {
                             val luma = 0.299f * r + 0.587f * g + 0.114f * b
-                            val sMult = (1f + satOffset).coerceIn(0f, 2f)
                             r = (luma + (r - luma) * sMult).coerceIn(0f, 1f)
                             g = (luma + (g - luma) * sMult).coerceIn(0f, 1f)
                             b = (luma + (b - luma) * sMult).coerceIn(0f, 1f)
-                            if (adj.colorChrome > 0f) {
+                            if (adj.colorChrome > 0.005f) {
                                 val maxC = max(r, max(g, b))
                                 val minC = min(r, min(g, b))
-                                val satEst = (maxC - minC)
-                                val dark = 1f - adj.colorChrome * 0.22f * satEst
+                                val dark = 1f - adj.colorChrome * 0.22f * (maxC - minC)
                                 r *= dark; g *= dark; b *= dark
                             }
                         }
 
-                        // Matching warm film Halation highlight glow (same threshold & tint as GL shader)
-                        if (halationAmt > 0.005f) {
+                        if (haloSrc != null) {
                             val xL = max(0, x - haloOffset)
                             val xR = min(w - 1, x + haloOffset)
-                            val pL = srcPixels[rowStart + xL]
-                            val pR = srcPixels[rowStart + xR]
-                            val pU = srcPixels[yUp + x]
-                            val pD = srcPixels[yDn + x]
-                            val avgR = (((pL shr 16) and 0xFF) + ((pR shr 16) and 0xFF) + ((pU shr 16) and 0xFF) + ((pD shr 16) and 0xFF)) / 1020f
-                            val avgG = (((pL shr 8) and 0xFF) + ((pR shr 8) and 0xFF) + ((pU shr 8) and 0xFF) + ((pD shr 8) and 0xFF)) / 1020f
-                            val avgB = ((pL and 0xFF) + (pR and 0xFF) + (pU and 0xFF) + (pD and 0xFF)) / 1020f
+                            val pL = haloSrc[rowStart + xL]
+                            val pR = haloSrc[rowStart + xR]
+                            val pU = haloSrc[yUp + x]
+                            val pD = haloSrc[yDn + x]
+                            val avgR = (((pL shr 16) and 0xFF) + ((pR shr 16) and 0xFF) + ((pU shr 16) and 0xFF) + ((pD shr 16) and 0xFF)) * 0.00098039f
+                            val avgG = (((pL shr 8) and 0xFF) + ((pR shr 8) and 0xFF) + ((pU shr 8) and 0xFF) + ((pD shr 8) and 0xFF)) * 0.00098039f
+                            val avgB = ((pL and 0xFF) + (pR and 0xFF) + (pU and 0xFF) + (pD and 0xFF)) * 0.00098039f
                             val bLuma = 0.299f * avgR + 0.587f * avgG + 0.114f * avgB
-                            val mask = smoothstep(((bLuma - 0.68f) / 0.30f).coerceIn(0f, 1f))
-                            if (mask > 0.001f) {
+                            if (bLuma > 0.68f) {
+                                val mask = smoothstep(((bLuma - 0.68f) * 3.333f).coerceIn(0f, 1f))
                                 val k = mask * halationAmt * 0.28f
                                 r = (r + 0.95f * k).coerceIn(0f, 1f)
                                 g = (g + 0.35f * k).coerceIn(0f, 1f)
@@ -487,29 +522,35 @@ object LutMath {
                             }
                         }
 
-                        // Matching organic luminance-weighted film grain
-                        if (grainAmt > 0.005f) {
+                        if (hasGrain) {
                             val luma = 0.299f * r + 0.587f * g + 0.114f * b
                             val midWeight = 1f - abs(luma * 2f - 1f) * 0.55f
-                            val gx = (x / grainCell).toInt()
-                            val gy = (y / grainCell).toInt()
-                            val hash = sin((gx * 12.9898 + gy * 78.233)) * 43758.5453
-                            val noise = ((hash - kotlin.math.floor(hash)).toFloat() - 0.5f) * 0.16f * grainAmt * midWeight
+                            val gx = (x * invGrainCell).toInt()
+                            // Fast integer hash (10x faster than sin/floor on mobile CPUs)
+                            var hVal = gx * 374761393 + gy * 668265263
+                            hVal = (hVal xor (hVal shr 13)) * 1274126177
+                            val noiseNorm = ((hVal xor (hVal shr 16)) and 0xFFFF) * (1f / 65535f) - 0.5f
+                            val noise = noiseNorm * 0.16f * grainAmt * midWeight
                             r = (r + noise).coerceIn(0f, 1f)
                             g = (g + noise).coerceIn(0f, 1f)
                             b = (b + noise).coerceIn(0f, 1f)
                         }
 
-                        val ri = (r * 255f).roundToInt().coerceIn(0, 255)
-                        val gi = (g * 255f).roundToInt().coerceIn(0, 255)
-                        val bi = (b * 255f).roundToInt().coerceIn(0, 255)
-                        dstPixels[rowStart + x] = (0xFF shl 24) or (ri shl 16) or (gi shl 8) or bi
+                        val ri = (r * 255f + 0.5f).toInt().coerceIn(0, 255)
+                        val gi = (g * 255f + 0.5f).toInt().coerceIn(0, 255)
+                        val bi = (b * 255f + 0.5f).toInt().coerceIn(0, 255)
+                        pixels[rowStart + x] = (0xFF shl 24) or (ri shl 16) or (gi shl 8) or bi
                     }
                 }
             }
         }.awaitAll()
 
-        Bitmap.createBitmap(dstPixels, w, h, Bitmap.Config.ARGB_8888)
+        if (source.isMutable && source.config == Bitmap.Config.ARGB_8888) {
+            source.setPixels(pixels, 0, w, 0, 0, w, h)
+            source
+        } else {
+            Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888)
+        }
     }
 
     /**

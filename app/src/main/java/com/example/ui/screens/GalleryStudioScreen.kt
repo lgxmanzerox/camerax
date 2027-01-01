@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import android.content.Intent
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -31,6 +32,7 @@ import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Compare
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -53,6 +55,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -61,6 +64,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import coil.compose.AsyncImage
 import com.example.R
 import com.example.lut.LutGlView
 import com.example.ui.AppScreen
@@ -85,16 +89,17 @@ fun GalleryStudioScreen(
 ) {
     BackHandler { viewModel.navigateBack() }
 
+    val context = LocalContext.current
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val prefs by viewModel.prefs.collectAsStateWithLifecycle()
     val allLooks by viewModel.allLooks.collectAsStateWithLifecycle()
+    val capturedPhotos by viewModel.capturedPhotos.collectAsStateWithLifecycle()
     val activeLutStrip by viewModel.activeLutStrip.collectAsStateWithLifecycle()
     val refBitmap by viewModel.referenceBitmap.collectAsStateWithLifecycle()
     val thumbs by viewModel.thumbnailCache.collectAsStateWithLifecycle()
 
     var glViewRef by remember { mutableStateOf<LutGlView?>(null) }
 
-    // Zero-permission Android Photo Picker (Google Play policy compliant)
     val photoPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.PickVisualMedia()
     ) { uri ->
@@ -151,11 +156,32 @@ fun GalleryStudioScreen(
                     color = CineTextPrimary
                 )
                 Text(
-                    text = if (uiState.studioBitmap != null) "صورة من المعرض • ${uiState.activeLook.name}"
+                    text = if (uiState.studioBitmap != null) "لقطة محفوظة • ${uiState.activeLook.name}"
                     else "صورة مرجعية • ${uiState.activeLook.name}",
                     style = MaterialTheme.typography.bodySmall,
-                    color = CineTextSecondary
+                    color = CineTextSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
+            }
+            val shareUri = uiState.studioPhotoUri ?: uiState.lastSavedUri
+            if (shareUri != null) {
+                IconButton(
+                    onClick = {
+                        try {
+                            val share = Intent(Intent.ACTION_SEND).apply {
+                                type = "image/jpeg"
+                                putExtra(Intent.EXTRA_STREAM, shareUri)
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            }
+                            context.startActivity(Intent.createChooser(share, "مشاركة الصورة"))
+                        } catch (_: Exception) {
+                        }
+                    },
+                    modifier = Modifier.testTag("studio_share_button")
+                ) {
+                    Icon(Icons.Filled.Share, contentDescription = "مشاركة الصورة", tint = CineTextPrimary)
+                }
             }
             IconButton(
                 onClick = {
@@ -191,6 +217,16 @@ fun GalleryStudioScreen(
                 },
                 modifier = Modifier.fillMaxSize()
             )
+            if (uiState.studioIsLoading) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(CineVoid.copy(alpha = 0.55f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    CircularProgressIndicator(color = CineAmber, strokeWidth = 3.dp)
+                }
+            }
             if (uiState.splitCompareEnabled) {
                 SplitCompareOverlay(
                     splitPosition = uiState.splitPosition,
@@ -241,7 +277,40 @@ fun GalleryStudioScreen(
             }
         }
 
-        Spacer(modifier = Modifier.height(10.dp))
+        // Recent CineLUT Captures Filmstrip (zero permissions — queries only app's Pictures/CineLUT!)
+        if (capturedPhotos.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(8.dp))
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 14.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                items(capturedPhotos, key = { it.uri.toString() }) { photo ->
+                    val selected = uiState.studioPhotoUri == photo.uri
+                    Box(
+                        modifier = Modifier
+                            .size(50.dp)
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(CineSurfaceElevated)
+                            .border(
+                                width = if (selected) 2.dp else 1.dp,
+                                color = if (selected) CineAmber else CineBorder,
+                                shape = RoundedCornerShape(9.dp)
+                            )
+                            .clickable { viewModel.loadStudioPhoto(photo.uri, navigateToStudio = false) }
+                    ) {
+                        AsyncImage(
+                            model = photo.uri,
+                            contentDescription = photo.displayName,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
 
         // Intensity slider
         Column(
@@ -321,7 +390,7 @@ fun GalleryStudioScreen(
             }
         }
 
-        Spacer(modifier = Modifier.height(10.dp))
+        Spacer(modifier = Modifier.height(8.dp))
 
         // Actions: Pick Photo + Export Full Resolution
         Row(

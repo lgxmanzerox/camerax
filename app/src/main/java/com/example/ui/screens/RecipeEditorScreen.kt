@@ -8,6 +8,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -108,6 +109,7 @@ fun RecipeEditorScreen(
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val prefs by viewModel.prefs.collectAsStateWithLifecycle()
     val allLooks by viewModel.allLooks.collectAsStateWithLifecycle()
+    val filterLists by viewModel.filterLists.collectAsStateWithLifecycle()
     val activeLutStrip by viewModel.activeLutStrip.collectAsStateWithLifecycle()
     val refBitmap by viewModel.referenceBitmap.collectAsStateWithLifecycle()
 
@@ -118,6 +120,7 @@ fun RecipeEditorScreen(
     var showBasePicker by remember { mutableStateOf(false) }
     var showCubeExportDialog by remember { mutableStateOf(false) }
     var recipeName by remember { mutableStateOf("") }
+    var selectedSaveListId by remember { mutableStateOf<Long?>(null) }
     var exportCubeName by remember { mutableStateOf("") }
     var editorHistogram by remember { mutableStateOf(FloatArray(40)) }
 
@@ -231,8 +234,9 @@ fun RecipeEditorScreen(
                     recipeName = if (uiState.activeLook.recipeDbId != null) {
                         uiState.activeLook.name
                     } else {
-                        "${uiState.activeLook.shortCode} Custom"
+                        "وصفة ${uiState.activeLook.shortCode}"
                     }
+                    selectedSaveListId = uiState.activeLook.listId
                     showSaveDialog = true
                 },
                 colors = ButtonDefaults.buttonColors(containerColor = CineAmber, contentColor = CineOnAmber),
@@ -631,6 +635,55 @@ fun RecipeEditorScreen(
                         ),
                         modifier = Modifier.fillMaxWidth()
                     )
+                    if (filterLists.isNotEmpty()) {
+                        Text(
+                            text = "القائمة:",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = CineTextSecondary
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            val noneSelected = selectedSaveListId == null
+                            Box(
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (noneSelected) CineAmber.copy(alpha = 0.2f) else CineSurface)
+                                    .border(1.dp, if (noneSelected) CineAmber else CineBorder, RoundedCornerShape(8.dp))
+                                    .clickable { selectedSaveListId = null }
+                                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text("بدون", fontSize = 11.sp, color = if (noneSelected) CineAmber else CineTextSecondary)
+                            }
+                            filterLists.forEach { list ->
+                                val picked = selectedSaveListId == list.id
+                                val col = androidx.compose.ui.graphics.Color(list.colorHex)
+                                Box(
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(if (picked) col.copy(alpha = 0.22f) else CineSurface)
+                                        .border(1.dp, if (picked) col else CineBorder, RoundedCornerShape(8.dp))
+                                        .clickable { selectedSaveListId = list.id }
+                                        .padding(horizontal = 8.dp, vertical = 5.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = list.name,
+                                        fontSize = 11.sp,
+                                        color = if (picked) CineTextPrimary else CineTextSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
                     if (editingExistingId != null) {
                         Text(
                             text = "يمكنك تحديث الوصفة الحالية أو حفظ نسخة جديدة باسم مختلف.",
@@ -643,7 +696,7 @@ fun RecipeEditorScreen(
             confirmButton = {
                 Button(
                     onClick = {
-                        viewModel.saveCurrentAsRecipe(recipeName, overwriteId = editingExistingId)
+                        viewModel.saveCurrentAsRecipe(recipeName, overwriteId = editingExistingId, listId = selectedSaveListId)
                         showSaveDialog = false
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = CineAmber, contentColor = CineOnAmber)
@@ -655,7 +708,7 @@ fun RecipeEditorScreen(
                 Row {
                     if (editingExistingId != null) {
                         TextButton(onClick = {
-                            viewModel.saveCurrentAsRecipe(recipeName, overwriteId = null)
+                            viewModel.saveCurrentAsRecipe(recipeName, overwriteId = null, listId = selectedSaveListId)
                             showSaveDialog = false
                         }) {
                             Text("حفظ كجديدة", color = CineAmber)
