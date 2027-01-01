@@ -3,6 +3,7 @@ package com.example.data
 import androidx.room.Entity
 import androidx.room.PrimaryKey
 import com.example.lut.FilmLook
+import com.example.lut.HueBandShifts
 import com.example.lut.LookCategory
 import com.example.lut.LutCatalog
 import com.example.lut.RecipeAdjustments
@@ -26,7 +27,18 @@ data class FilmRecipeEntity(
     val grainIntensity: Float,
     val grainSize: Float,
     val halation: Float,
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    // Pro grading fields added in DB v2 (all defaulted safely for existing rows)
+    val temperature: Float = 0f,
+    val tint: Float = 0f,
+    val vibrance: Float = 0f,
+    val colorChromeBlue: Float = 0f,
+    val shoulderRoll: Float = 0f,
+    val shadowHue: Float = 210f,
+    val shadowSat: Float = 0f,
+    val highlightHue: Float = 40f,
+    val highlightSat: Float = 0f,
+    val hslSerialized: String = ""
 ) {
     fun toAdjustments() = RecipeAdjustments(
         intensity = intensity,
@@ -41,7 +53,17 @@ data class FilmRecipeEntity(
         fade = fade,
         grainIntensity = grainIntensity,
         grainSize = grainSize,
-        halation = halation
+        halation = halation,
+        temperature = temperature,
+        tint = tint,
+        vibrance = vibrance,
+        colorChromeBlue = colorChromeBlue,
+        shoulderRoll = shoulderRoll,
+        shadowHue = shadowHue,
+        shadowSat = shadowSat,
+        highlightHue = highlightHue,
+        highlightSat = highlightSat,
+        hueBands = HueBandShifts.deserialize(hslSerialized)
     )
 
     fun toFilmLook(importedCubes: List<FilmLook>): FilmLook {

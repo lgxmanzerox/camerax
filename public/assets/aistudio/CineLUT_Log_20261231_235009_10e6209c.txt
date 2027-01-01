@@ -1,0 +1,46 @@
+======================================
+CineLUT Diagnostic Error Report
+Generated: 2026-12-31 23:50:09.621
+Device: Xiaomi 22101316G
+Brand/Hardware: Redmi / mt6877
+Android: 14 (API 34)
+ABIs: arm64-v8a, armeabi-v7a, armeabi
+--- Camera2 Diagnostics ---
+Lenses: 2
+Active: 1× (id=0) level=LEVEL_3
+RAW=true OIS=true EIS=true 4K30=true FHD60=false
+ISO=50-6400 MaxPhoto=4096x3072
+======================================
+
+[2026-12-31 23:47:01.228] [INFO/AppLogger] === CineLUT session started === Xiaomi 22101316G | Android 14 (API 34) | mt6877
+[2026-12-31 23:47:01.634] [INFO/Camera2] Probed 2 lenses: 1×(id=0,LEVEL_3,RAW=true,OIS=true,EIS=true,4K=true,60fps=false), أمامية(id=1,LEVEL_3,RAW=true,OIS=false,EIS=true,4K=false,60fps=false)
+[2026-12-31 23:47:12.698] [INFO/Camera2Controller] Preview session configured lens=1× size=1920x1088 raw=false
+[2026-12-31 23:47:26.663] [INFO/Camera2Controller] Preview session configured lens=أمامية size=1920x1088 raw=false
+[2026-12-31 23:47:28.785] [INFO/Camera2Controller] Preview session configured lens=1× size=1920x1088 raw=false
+[2026-12-31 23:49:41.976] [ERROR/Camera2Controller] createPreviewSession failed
+android.hardware.camera2.CameraAccessException: CAMERA_ERROR (3): endConfigure:672: Camera 0: Error configuring streams: Broken pipe (-32)
+	at android.hardware.camera2.CameraManager.throwAsPublicException(CameraManager.java:1689)
+	at android.hardware.camera2.impl.ICameraDeviceUserWrapper.endConfigure(ICameraDeviceUserWrapper.java:119)
+	at android.hardware.camera2.impl.CameraDeviceImpl.configureStreamsChecked(CameraDeviceImpl.java:548)
+	at android.hardware.camera2.impl.CameraDeviceImpl.createCaptureSessionInternal(CameraDeviceImpl.java:768)
+	at android.hardware.camera2.impl.CameraDeviceImpl.createCaptureSession(CameraDeviceImpl.java:714)
+	at com.example.camera.Camera2Controller.createManagedCaptureSession(Camera2Controller.kt:562)
+	at com.example.camera.Camera2Controller.createPreviewSession(Camera2Controller.kt:523)
+	at com.example.camera.Camera2Controller.access$createPreviewSession(Camera2Controller.kt:112)
+	at com.example.camera.Camera2Controller$openCamera$1.onOpened(Camera2Controller.kt:413)
+	at android.hardware.camera2.impl.CameraDeviceImpl$1.run(CameraDeviceImpl.java:187)
+	at android.os.Handler.handleCallback(Handler.java:958)
+	at android.os.Handler.dispatchMessage(Handler.java:99)
+	at android.os.Looper.loopOnce(Looper.java:222)
+	at android.os.Looper.loop(Looper.java:314)
+	at android.os.HandlerThread.run(HandlerThread.java:67)
+Caused by: android.os.ServiceSpecificException: endConfigure:672: Camera 0: Error configuring streams: Broken pipe (-32) (code 10)
+	at android.os.Parcel.createExceptionOrNull(Parcel.java:3093)
+	at android.os.Parcel.createException(Parcel.java:3063)
+	at android.os.Parcel.readException(Parcel.java:3046)
+	at android.os.Parcel.readException(Parcel.java:2988)
+	at android.hardware.camera2.ICameraDeviceUser$Stub$Proxy.endConfigure(ICameraDeviceUser.java:705)
+	at android.hardware.camera2.impl.ICameraDeviceUserWrapper.endConfigure(ICameraDeviceUserWrapper.java:116)
+	... 13 more
+[2026-12-31 23:49:42.291] [ERROR/Camera2Controller] Preview session onConfigureFailed lens=1× raw=false
+[2026-12-31 23:49:42.381] [INFO/Camera2Controller] Preview session configured lens=1× size=1920x1088 raw=false

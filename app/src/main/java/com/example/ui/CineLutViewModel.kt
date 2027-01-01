@@ -141,6 +141,7 @@ class CineLutViewModel(application: Application) : AndroidViewModel(application)
     val thumbnailCache: StateFlow<Map<String, Bitmap>> = _thumbnailCache
 
     private var lutJob: Job? = null
+    private var lastBakedSig: Int = 0
     private var recordingTimerJob: Job? = null
     private var audioMeterJob: Job? = null
     private var selfTimerJob: Job? = null
@@ -295,24 +296,48 @@ class CineLutViewModel(application: Application) : AndroidViewModel(application)
         val recipeAdj = look.recipeDbId?.let { id ->
             savedRecipes.value.find { it.id == id }?.toAdjustments()
         }
-        _uiState.update {
-            it.copy(
-                activeLook = look,
-                adjustments = recipeAdj ?: RecipeAdjustments(
-                    intensity = 1f,
-                    grainSize = look.grainSize
-                )
-            )
-        }
+        val adj = recipeAdj ?: RecipeAdjustments(
+            intensity = 1f,
+            grainSize = look.grainSize
+        )
+        _uiState.update { it.copy(activeLook = look, adjustments = adj) }
         if (persist && look.recipeDbId == null) {
             viewModelScope.launch { repository.saveLastLook(look.id) }
         }
+        lastBakedSig = adj.bakedSignature()
+        rebuildLutStrip(look, adj, debounceMs = 0L)
+    }
+
+    /** Changes the base film simulation inside the Recipe Studio without wiping current adjustments. */
+    fun switchBaseLookPreservingEdits(newBase: FilmLook) {
+        val cur = _uiState.value
+        val nextLook = if (cur.activeLook.recipeDbId != null) {
+            // Keep editing recipe metadata, just swap its underlying base look
+            newBase.copy(
+                id = cur.activeLook.id,
+                name = cur.activeLook.name,
+                shortCode = cur.activeLook.shortCode,
+                recipeDbId = cur.activeLook.recipeDbId,
+                baseLookId = newBase.id,
+                category = LookCategory.USER_RECIPE
+            )
+        } else {
+            newBase
+        }
+        val adj = cur.adjustments
+        _uiState.update { it.copy(activeLook = nextLook) }
+        lastBakedSig = adj.bakedSignature()
+        rebuildLutStrip(nextLook, adj, debounceMs = 0L)
+    }
+
+    private fun rebuildLutStrip(look: FilmLook, adj: RecipeAdjustments, debounceMs: Long) {
         lutJob?.cancel()
         lutJob = viewModelScope.launch(Dispatchers.Default) {
+            if (debounceMs > 0L) delay(debounceMs)
             val size = if (look.isCustomCube) 32 else LutMath.DEFAULT_LUT_SIZE
-            val strip = LutMath.buildLutStripBitmap(look, size)
+            val strip = LutMath.buildLutStripBitmap(look, size, recipeAdj = adj)
             _activeLutStrip.value = LutStripPayload(
-                lookId = look.id,
+                lookId = "${look.id}_${adj.bakedSignature()}",
                 bitmap = strip,
                 size = strip.height
             )
@@ -320,14 +345,21 @@ class CineLutViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun updateAdjustments(transform: (RecipeAdjustments) -> RecipeAdjustments) {
-        _uiState.update { it.copy(adjustments = transform(it.adjustments)) }
+        val updated = transform(_uiState.value.adjustments)
+        _uiState.update { it.copy(adjustments = updated) }
+        val sig = updated.bakedSignature()
+        if (sig != lastBakedSig) {
+            lastBakedSig = sig
+            rebuildLutStrip(_uiState.value.activeLook, updated, debounceMs = 45L)
+        }
     }
 
     fun resetAdjustments() {
         val look = _uiState.value.activeLook
-        _uiState.update {
-            it.copy(adjustments = RecipeAdjustments(intensity = 1f, grainSize = look.grainSize))
-        }
+        val adj = RecipeAdjustments(intensity = 1f, grainSize = look.grainSize)
+        _uiState.update { it.copy(adjustments = adj) }
+        lastBakedSig = adj.bakedSignature()
+        rebuildLutStrip(look, adj, debounceMs = 0L)
         showToast("تمت إعادة ضبط الإعدادات اللونية")
     }
 
@@ -452,8 +484,8 @@ class CineLutViewModel(application: Application) : AndroidViewModel(application)
         updateManualSettings { it.copy(videoProfile = profile) }
     }
 
-    // ---- Save / Delete Custom Recipe ----
-    fun saveCurrentAsRecipe(name: String) {
+    // ---- Save / Update / Delete Custom Recipe & Export .cube ----
+    fun saveCurrentAsRecipe(name: String, overwriteId: Long? = null) {
         val clean = name.trim()
         if (clean.isEmpty()) return
         val look = _uiState.value.activeLook
@@ -461,6 +493,7 @@ class CineLutViewModel(application: Application) : AndroidViewModel(application)
         val baseId = look.baseLookId ?: look.id
         viewModelScope.launch {
             val entity = FilmRecipeEntity(
+                id = overwriteId ?: 0L,
                 name = clean,
                 baseLookId = baseId,
                 intensity = adj.intensity,
@@ -475,10 +508,50 @@ class CineLutViewModel(application: Application) : AndroidViewModel(application)
                 fade = adj.fade,
                 grainIntensity = adj.grainIntensity,
                 grainSize = adj.grainSize,
-                halation = adj.halation
+                halation = adj.halation,
+                temperature = adj.temperature,
+                tint = adj.tint,
+                vibrance = adj.vibrance,
+                colorChromeBlue = adj.colorChromeBlue,
+                shoulderRoll = adj.shoulderRoll,
+                shadowHue = adj.shadowHue,
+                shadowSat = adj.shadowSat,
+                highlightHue = adj.highlightHue,
+                highlightSat = adj.highlightSat,
+                hslSerialized = adj.hueBands.serialize()
             )
-            repository.saveRecipe(entity)
-            showToast("تم حفظ الوصفة «$clean»")
+            val savedId = repository.saveRecipe(entity)
+            if (overwriteId != null) {
+                showToast("تم تحديث الوصفة «$clean»")
+            } else {
+                val newLook = entity.copy(id = savedId).toFilmLook(
+                    importedLuts.value.map { it.toFilmLook() }
+                )
+                _uiState.update { it.copy(activeLook = newLook) }
+                showToast("تم حفظ الوصفة «$clean»")
+            }
+        }
+    }
+
+    fun exportCurrentRecipeAsCube(exportTitle: String? = null, onDone: (Uri?, String?) -> Unit = { _, _ -> }) {
+        val ctx = getApplication<Application>()
+        val look = _uiState.value.activeLook
+        val adj = _uiState.value.adjustments
+        val title = exportTitle?.trim().takeUnless { it.isNullOrEmpty() } ?: "${look.name} Recipe"
+        viewModelScope.launch {
+            showToast("جارٍ توليد ملف .cube بدقة 33×33×33...")
+            val cubeData = withContext(Dispatchers.Default) {
+                LutMath.buildExportCubeTable(title = title, look = look, adj = adj, exportSize = 33)
+            }
+            val (uri, filename) = MediaOutputHelper.saveCubeToDownloads(ctx, title) { out ->
+                com.example.lut.CubeLutExporter.writeToStream(cubeData, out)
+            }
+            if (uri != null) {
+                showToast("تم تصدير $filename في Downloads/CineLUT")
+            } else {
+                showToast("تعذر تصدير ملف .cube")
+            }
+            onDone(uri, filename)
         }
     }
 
@@ -736,7 +809,7 @@ class CineLutViewModel(application: Application) : AndroidViewModel(application)
     }
 
     // ---- Gallery Studio ----
-    fun loadStudioPhoto(uri: Uri) {
+    fun loadStudioPhoto(uri: Uri, navigateToStudio: Boolean = true) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val ctx = getApplication<Application>()
@@ -760,7 +833,12 @@ class CineLutViewModel(application: Application) : AndroidViewModel(application)
                 }
                 val mutable = if (raw.config == Bitmap.Config.ARGB_8888) raw
                 else raw.copy(Bitmap.Config.ARGB_8888, false)
-                _uiState.update { it.copy(studioBitmap = mutable, currentScreen = AppScreen.GALLERY_STUDIO) }
+                _uiState.update {
+                    it.copy(
+                        studioBitmap = mutable,
+                        currentScreen = if (navigateToStudio) AppScreen.GALLERY_STUDIO else it.currentScreen
+                    )
+                }
             } catch (_: Exception) {
                 showToast("تعذر تحميل الصورة المختارة")
             }

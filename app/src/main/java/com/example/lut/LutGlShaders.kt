@@ -136,9 +136,11 @@ object LutGlShaders {
                         color = clamp(color * pow(2.0, uExposureEv), 0.0, 1.0);
                     }
 
-                    // Fuji-style WB shift
-                    color.r = clamp(color.r * (1.0 + uWbRed * 0.16), 0.0, 1.0);
-                    color.b = clamp(color.b * (1.0 + uWbBlue * 0.16), 0.0, 1.0);
+                    // Fuji-style WB shift (softly tapered near pure white highlights)
+                    float pk = max(color.r, max(color.g, color.b));
+                    float hiProt = 1.0 - smoothstep(0.78, 1.0, pk) * 0.72;
+                    color.r = clamp(color.r * (1.0 + uWbRed * 0.14 * hiProt), 0.0, 1.0);
+                    color.b = clamp(color.b * (1.0 + uWbBlue * 0.14 * hiProt), 0.0, 1.0);
 
                     // Tone curve
                     if (abs(uContrast) > 0.002 || abs(uHighlights) > 0.002 ||

@@ -221,7 +221,8 @@ class LutGlRenderer(
     private val frameAvailable = AtomicBoolean(false)
 
     private val vertexBuffer: FloatBuffer
-    private val texCoordBuffer: FloatBuffer
+    private val cameraTexCoordBuffer: FloatBuffer
+    private val staticTexCoordBuffer: FloatBuffer
     private val texMatrix = FloatArray(16)
     private val mvpMatrix = FloatArray(16)
     private val identityMatrix = FloatArray(16)
@@ -244,6 +245,7 @@ class LutGlRenderer(
     private val startTimeMs = System.currentTimeMillis()
     private var hasLutTexture = false
     private var hasStaticTexture = false
+    private var loggedFirstTexMatrix = false
 
     private val quadCoords = floatArrayOf(
         -1f, -1f,
@@ -251,7 +253,16 @@ class LutGlRenderer(
         -1f,  1f,
          1f,  1f
     )
-    private val texCoords = floatArrayOf(
+    // Camera2 SurfaceTexture.getTransformMatrix() expects standard OpenGL bottom-left UV origin
+    // (it already includes the buffer's vertical flip + sensor orientation rotation).
+    private val cameraTexCoords = floatArrayOf(
+        0f, 0f,
+        1f, 0f,
+        0f, 1f,
+        1f, 1f
+    )
+    // Static Android Bitmaps uploaded via GLUtils.texImage2D() have row 0 at top (v=0), so V is flipped.
+    private val staticTexCoords = floatArrayOf(
         0f, 1f,
         1f, 1f,
         0f, 0f,
@@ -266,9 +277,13 @@ class LutGlRenderer(
             .order(ByteOrder.nativeOrder()).asFloatBuffer().apply {
                 put(quadCoords); position(0)
             }
-        texCoordBuffer = ByteBuffer.allocateDirect(texCoords.size * 4)
+        cameraTexCoordBuffer = ByteBuffer.allocateDirect(cameraTexCoords.size * 4)
             .order(ByteOrder.nativeOrder()).asFloatBuffer().apply {
-                put(texCoords); position(0)
+                put(cameraTexCoords); position(0)
+            }
+        staticTexCoordBuffer = ByteBuffer.allocateDirect(staticTexCoords.size * 4)
+            .order(ByteOrder.nativeOrder()).asFloatBuffer().apply {
+                put(staticTexCoords); position(0)
             }
     }
 
@@ -345,6 +360,18 @@ class LutGlRenderer(
                     surfaceTexture?.getTransformMatrix(texMatrix)
                     frameTimestampNs = surfaceTexture?.timestamp ?: 0L
                     gotNewCameraFrame = true
+                    if (!loggedFirstTexMatrix) {
+                        loggedFirstTexMatrix = true
+                        AppLogger.i(
+                            "LutGlView",
+                            "First frame texMatrix=[%.2f,%.2f,%.2f,%.2f | %.2f,%.2f,%.2f,%.2f] mirror=$mirrorHorizontal srcAspect=%.2f"
+                                .format(
+                                    texMatrix[0], texMatrix[4], texMatrix[8], texMatrix[12],
+                                    texMatrix[1], texMatrix[5], texMatrix[9], texMatrix[13],
+                                    sourceAspect
+                                )
+                        )
+                    }
                 } catch (e: Exception) {
                     AppLogger.w("LutGlView", "updateTexImage failed", e)
                 }
@@ -440,8 +467,9 @@ class LutGlRenderer(
             GLES20.glVertexAttribPointer(h.aPosition, 2, GLES20.GL_FLOAT, false, 0, vertexBuffer)
         }
         if (h.aTexCoord >= 0) {
+            val uvBuf = if (drawCamera) cameraTexCoordBuffer else staticTexCoordBuffer
             GLES20.glEnableVertexAttribArray(h.aTexCoord)
-            GLES20.glVertexAttribPointer(h.aTexCoord, 2, GLES20.GL_FLOAT, false, 0, texCoordBuffer)
+            GLES20.glVertexAttribPointer(h.aTexCoord, 2, GLES20.GL_FLOAT, false, 0, uvBuf)
         }
 
         if (h.uTexMatrix >= 0) GLES20.glUniformMatrix4fv(h.uTexMatrix, 1, false, texMatrix, 0)

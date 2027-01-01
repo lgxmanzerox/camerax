@@ -114,3 +114,30 @@ object CubeLutParser {
         return ((v - min) / span).coerceIn(0f, 1f)
     }
 }
+
+/**
+ * Standard Adobe / DaVinci Resolve / Blackmagic .cube 3D LUT exporter.
+ * Writes RGB floats in the canonical order: R fastest, G middle, B slowest.
+ */
+object CubeLutExporter {
+    fun writeToStream(lut: CubeLutData, outputStream: java.io.OutputStream) {
+        val writer = outputStream.bufferedWriter(Charsets.UTF_8)
+        val cleanTitle = lut.title.replace("\"", "").replace("\n", " ").trim().ifEmpty { "CineLUT Recipe" }
+        writer.appendLine("# Exported by CineLUT Recipe Studio (Rec.709 / sRGB)")
+        writer.appendLine("TITLE \"$cleanTitle\"")
+        writer.appendLine("LUT_3D_SIZE ${lut.size}")
+        writer.appendLine("DOMAIN_MIN 0.0 0.0 0.0")
+        writer.appendLine("DOMAIN_MAX 1.0 1.0 1.0")
+        val t = lut.table
+        val n3 = lut.size * lut.size * lut.size
+        val locale = java.util.Locale.US
+        for (i in 0 until n3) {
+            val base = i * 3
+            val r = t[base].coerceIn(0f, 1f)
+            val g = t[base + 1].coerceIn(0f, 1f)
+            val b = t[base + 2].coerceIn(0f, 1f)
+            writer.appendLine("%.6f %.6f %.6f".format(locale, r, g, b))
+        }
+        writer.flush()
+    }
+}

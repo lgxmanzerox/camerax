@@ -47,15 +47,17 @@ object LutMath {
             b = (b * evMult).coerceIn(0f, 1.5f)
         }
 
-        // 2. White balance temperature, tint & Fuji R/B shift
-        val rGain = (1f + look.temperature * 0.14f + look.wbRedShift * 0.16f + look.tint * 0.05f).coerceIn(0.6f, 1.5f)
-        val gGain = (1f - look.tint * 0.10f).coerceIn(0.7f, 1.3f)
-        val bGain = (1f - look.temperature * 0.14f + look.wbBlueShift * 0.16f + look.tint * 0.05f).coerceIn(0.6f, 1.5f)
-        r = (r * rGain).coerceIn(0f, 1.3f)
-        g = (g * gGain).coerceIn(0f, 1.3f)
-        b = (b * bGain).coerceIn(0f, 1.3f)
+        // 2. White balance temperature, tint & Fuji R/B shift (tapered near specular white)
+        val peakC = max(r, max(g, b))
+        val hiProtect = 1f - smoothstep(((peakC - 0.78f) / 0.22f).coerceIn(0f, 1f)) * 0.72f
+        val rGain = 1f + (look.temperature * 0.075f + look.wbRedShift * 0.11f + look.tint * 0.03f) * hiProtect
+        val gGain = 1f + (-look.tint * 0.05f) * hiProtect
+        val bGain = 1f + (-look.temperature * 0.075f + look.wbBlueShift * 0.11f + look.tint * 0.03f) * hiProtect
+        r = (r * rGain.coerceIn(0.75f, 1.3f)).coerceIn(0f, 1.35f)
+        g = (g * gGain.coerceIn(0.80f, 1.2f)).coerceIn(0f, 1.35f)
+        b = (b * bGain.coerceIn(0.75f, 1.3f)).coerceIn(0f, 1.35f)
 
-        // Soft film shoulder roll-off
+        // Soft film shoulder roll-off (preserves clean whites near 1.0)
         val roll = look.shoulderRoll.coerceIn(0f, 0.5f)
         if (roll > 0.001f) {
             r = applyShoulder(r, roll)
@@ -146,18 +148,53 @@ object LutMath {
         g = out[1]
         b = out[2]
 
-        // 6. Split Toning (highlight & shadow dye casts)
+        // 6. Restrained filmic split-toning:
+        //    - Shadows peak around luma 0.16..0.28 and taper cleanly to 0 at pure black (0.0) and mid-grey (>=0.44).
+        //    - Highlights peak around luma 0.72..0.84 and taper cleanly to 0 at mid-grey (<=0.56) and pure white (1.0).
+        //    This keeps blacks, neutral mid-greys, and specular whites genuinely clean with zero color wash.
         val luma = 0.299f * r + 0.587f * g + 0.114f * b
-        val hiMask = smoothstep(((luma - 0.35f) / 0.65f).coerceIn(0f, 1f))
-        val shMask = smoothstep(((0.65f - luma) / 0.65f).coerceIn(0f, 1f))
+        val shMask = smoothstep((luma / 0.14f).coerceIn(0f, 1f)) *
+            smoothstep(((0.44f - luma) / 0.24f).coerceIn(0f, 1f))
+        val hiMask = smoothstep(((luma - 0.56f) / 0.22f).coerceIn(0f, 1f)) *
+            smoothstep(((1.0f - luma) / 0.16f).coerceIn(0f, 1f))
+        val tintScale = 0.65f
 
-        r = (r + look.highlightTintR * hiMask + look.shadowTintR * shMask).coerceIn(0f, 1f)
-        g = (g + look.highlightTintG * hiMask + look.shadowTintG * shMask).coerceIn(0f, 1f)
-        b = (b + look.highlightTintB * hiMask + look.shadowTintB * shMask).coerceIn(0f, 1f)
+        r = (r + (look.highlightTintR * hiMask + look.shadowTintR * shMask) * tintScale).coerceIn(0f, 1f)
+        g = (g + (look.highlightTintG * hiMask + look.shadowTintG * shMask) * tintScale).coerceIn(0f, 1f)
+        b = (b + (look.highlightTintB * hiMask + look.shadowTintB * shMask) * tintScale).coerceIn(0f, 1f)
 
         out[0] = r
         out[1] = g
         out[2] = b
+    }
+
+    /**
+     * Merges pro baked recipe adjustments (temperature, tint, vibrance, colorChromeBlue,
+     * shoulderRoll, split toning, 6-band HSL) cleanly onto a built-in FilmLook.
+     */
+    fun composeLookWithBakedEdits(base: FilmLook, adj: RecipeAdjustments?): FilmLook {
+        if (adj == null || !adj.hasBakedColorEdits) return base
+        val sh = splitToneToRgbOffsets(adj.shadowHue, adj.shadowSat)
+        val hi = splitToneToRgbOffsets(adj.highlightHue, adj.highlightSat)
+        val combinedBands = HueBandShifts(
+            hueDeg = FloatArray(6) { (base.hueBands.hueDeg[it] + adj.hueBands.hueDeg[it]).coerceIn(-60f, 60f) },
+            satMult = FloatArray(6) { (base.hueBands.satMult[it] * adj.hueBands.satMult[it]).coerceIn(0f, 2.5f) },
+            lumShift = FloatArray(6) { (base.hueBands.lumShift[it] + adj.hueBands.lumShift[it]).coerceIn(-0.45f, 0.45f) }
+        )
+        return base.copy(
+            temperature = (base.temperature + adj.temperature).coerceIn(-1f, 1f),
+            tint = (base.tint + adj.tint).coerceIn(-1f, 1f),
+            vibrance = (base.vibrance + adj.vibrance).coerceIn(-1f, 1f),
+            colorChromeBlue = (base.colorChromeBlue + adj.colorChromeBlue).coerceIn(0f, 1f),
+            shoulderRoll = (base.shoulderRoll + adj.shoulderRoll).coerceIn(0f, 0.5f),
+            shadowTintR = base.shadowTintR + sh[0],
+            shadowTintG = base.shadowTintG + sh[1],
+            shadowTintB = base.shadowTintB + sh[2],
+            highlightTintR = base.highlightTintR + hi[0],
+            highlightTintG = base.highlightTintG + hi[1],
+            highlightTintB = base.highlightTintB + hi[2],
+            hueBands = combinedBands
+        )
     }
 
     /**
@@ -166,7 +203,8 @@ object LutMath {
      */
     fun buildLutStripBitmap(
         look: FilmLook,
-        lutSize: Int = DEFAULT_LUT_SIZE
+        lutSize: Int = DEFAULT_LUT_SIZE,
+        recipeAdj: RecipeAdjustments? = null
     ): Bitmap {
         val cubeData = if (look.isCustomCube && !look.cubeFilePath.isNullOrBlank()) {
             try {
@@ -178,6 +216,12 @@ object LutMath {
         } else {
             null
         }
+
+        val composed = if (cubeData == null) composeLookWithBakedEdits(look, recipeAdj) else look
+        val hasPostEdits = cubeData != null && recipeAdj != null && recipeAdj.hasBakedColorEdits
+        val postLook = if (hasPostEdits) {
+            composeLookWithBakedEdits(LutCatalog.findById("cine_rec709")!!.copy(shoulderRoll = 0f), recipeAdj)
+        } else null
 
         val n = if (cubeData != null && cubeData.size in 8..33) {
             min(cubeData.size, 32)
@@ -201,8 +245,11 @@ object LutMath {
                     val r = rIdx / denom
                     if (cubeData != null) {
                         sampleCube(cubeData, r, g, b, tmp)
+                        if (postLook != null) {
+                            evaluateColor(tmp[0], tmp[1], tmp[2], postLook, tmp)
+                        }
                     } else {
-                        evaluateColor(r, g, b, look, tmp)
+                        evaluateColor(r, g, b, composed, tmp)
                     }
                     val ri = (tmp[0].coerceIn(0f, 1f) * 255f).roundToInt()
                     val gi = (tmp[1].coerceIn(0f, 1f) * 255f).roundToInt()
@@ -219,17 +266,38 @@ object LutMath {
      * Generates a lightweight 3D LUT table array for ultra-fast multi-threaded CPU baking
      * (used for high-res JPEG captures and Gallery Studio exports).
      */
-    fun buildLutTable(look: FilmLook, defaultSize: Int = 24): CubeLutData {
-        if (look.isCustomCube && !look.cubeFilePath.isNullOrBlank()) {
+    fun buildLutTable(
+        look: FilmLook,
+        defaultSize: Int = 24,
+        recipeAdj: RecipeAdjustments? = null
+    ): CubeLutData {
+        val rawCube = if (look.isCustomCube && !look.cubeFilePath.isNullOrBlank()) {
             try {
                 val f = File(look.cubeFilePath)
-                if (f.exists()) {
-                    return FileInputStream(f).use { CubeLutParser.parse(it, look.name) }
-                }
+                if (f.exists()) FileInputStream(f).use { CubeLutParser.parse(it, look.name) } else null
             } catch (_: Exception) {
-                // Fall back to neutral identity
+                null
             }
+        } else null
+
+        if (rawCube != null) {
+            if (recipeAdj == null || !recipeAdj.hasBakedColorEdits) return rawCube
+            val postLook = composeLookWithBakedEdits(
+                LutCatalog.findById("cine_rec709")!!.copy(shoulderRoll = 0f),
+                recipeAdj
+            )
+            val n = rawCube.size
+            val outTbl = FloatArray(n * n * n * 3)
+            val tmp = FloatArray(3)
+            for (i in 0 until n * n * n) {
+                val base = i * 3
+                evaluateColor(rawCube.table[base], rawCube.table[base + 1], rawCube.table[base + 2], postLook, tmp)
+                outTbl[base] = tmp[0]; outTbl[base + 1] = tmp[1]; outTbl[base + 2] = tmp[2]
+            }
+            return CubeLutData(title = look.name, size = n, table = outTbl)
         }
+
+        val composed = composeLookWithBakedEdits(look, recipeAdj)
         val n = defaultSize
         val table = FloatArray(n * n * n * 3)
         val tmp = FloatArray(3)
@@ -241,7 +309,7 @@ object LutMath {
                 val g = gIdx / denom
                 for (rIdx in 0 until n) {
                     val r = rIdx / denom
-                    evaluateColor(r, g, b, look, tmp)
+                    evaluateColor(r, g, b, composed, tmp)
                     table[idx++] = tmp[0]
                     table[idx++] = tmp[1]
                     table[idx++] = tmp[2]
@@ -249,6 +317,74 @@ object LutMath {
             }
         }
         return CubeLutData(title = look.name, size = n, table = table)
+    }
+
+    /**
+     * Generates a complete 33x33x33 Rec.709 .cube 3D LUT combining the base FilmLook
+     * AND all RecipeAdjustments (tone, WB shift, split toning, 6-band HSL, etc.)
+     * for export to DaVinci Resolve, Premiere, or Blackmagic Camera.
+     */
+    fun buildExportCubeTable(
+        title: String,
+        look: FilmLook,
+        adj: RecipeAdjustments,
+        exportSize: Int = 33
+    ): CubeLutData {
+        val baseTable = buildLutTable(look, defaultSize = exportSize, recipeAdj = adj)
+        val n = exportSize
+        val table = FloatArray(n * n * n * 3)
+        val tmp = FloatArray(3)
+        val denom = (n - 1).toFloat()
+        val intensity = adj.intensity.coerceIn(0f, 1f)
+        val evMult = 2.0.pow(adj.exposureEv.toDouble()).toFloat()
+        var idx = 0
+        for (bIdx in 0 until n) {
+            val inB = bIdx / denom
+            for (gIdx in 0 until n) {
+                val inG = gIdx / denom
+                for (rIdx in 0 until n) {
+                    val inR = rIdx / denom
+                    sampleCube(baseTable, inR, inG, inB, tmp)
+                    var r = lerp(inR, tmp[0], intensity)
+                    var g = lerp(inG, tmp[1], intensity)
+                    var b = lerp(inB, tmp[2], intensity)
+
+                    if (adj.exposureEv != 0f) {
+                        r = (r * evMult).coerceIn(0f, 1f)
+                        g = (g * evMult).coerceIn(0f, 1f)
+                        b = (b * evMult).coerceIn(0f, 1f)
+                    }
+                    if (adj.wbRedShift != 0f || adj.wbBlueShift != 0f) {
+                        val pk = max(r, max(g, b))
+                        val hiProt = 1f - smoothstep(((pk - 0.78f) / 0.22f).coerceIn(0f, 1f)) * 0.72f
+                        r = (r * (1f + adj.wbRedShift * 0.14f * hiProt)).coerceIn(0f, 1f)
+                        b = (b * (1f + adj.wbBlueShift * 0.14f * hiProt)).coerceIn(0f, 1f)
+                    }
+                    if (adj.contrast != 0f || adj.highlights != 0f || adj.shadows != 0f || adj.fade != 0f) {
+                        r = applyToneCurve(r, adj.contrast, adj.highlights, adj.shadows, adj.fade)
+                        g = applyToneCurve(g, adj.contrast, adj.highlights, adj.shadows, adj.fade)
+                        b = applyToneCurve(b, adj.contrast, adj.highlights, adj.shadows, adj.fade)
+                    }
+                    if (adj.saturation != 0f || adj.colorChrome > 0f) {
+                        val luma = 0.299f * r + 0.587f * g + 0.114f * b
+                        val sMult = (1f + adj.saturation).coerceIn(0f, 2f)
+                        r = (luma + (r - luma) * sMult).coerceIn(0f, 1f)
+                        g = (luma + (g - luma) * sMult).coerceIn(0f, 1f)
+                        b = (luma + (b - luma) * sMult).coerceIn(0f, 1f)
+                        if (adj.colorChrome > 0f) {
+                            val maxC = max(r, max(g, b))
+                            val minC = min(r, min(g, b))
+                            val dark = 1f - adj.colorChrome * 0.22f * (maxC - minC)
+                            r *= dark; g *= dark; b *= dark
+                        }
+                    }
+                    table[idx++] = r.coerceIn(0f, 1f)
+                    table[idx++] = g.coerceIn(0f, 1f)
+                    table[idx++] = b.coerceIn(0f, 1f)
+                }
+            }
+        }
+        return CubeLutData(title = title, size = n, table = table)
     }
 
     /**
@@ -265,11 +401,9 @@ object LutMath {
         source.getPixels(srcPixels, 0, w, 0, 0, w, h)
         val dstPixels = IntArray(w * h)
 
-        val lut = buildLutTable(look, defaultSize = 20)
+        val lut = buildLutTable(look, defaultSize = 20, recipeAdj = adj)
         val intensity = adj.intensity.coerceIn(0f, 1f)
         val evMult = 2.0.pow(adj.exposureEv.toDouble()).toFloat()
-        val rShift = (1f + adj.wbRedShift * 0.16f).coerceIn(0.65f, 1.45f)
-        val bShift = (1f + adj.wbBlueShift * 0.16f).coerceIn(0.65f, 1.45f)
         val grainAmt = (look.grainIntensity + adj.grainIntensity).coerceIn(0f, 1f)
         val resScale = (min(w, h).toFloat() / 1080f).coerceAtLeast(1f)
         val grainCell = lerp(1.2f, 3.2f, (if (adj.grainIntensity != 0f) adj.grainSize else look.grainSize).coerceIn(0f, 1f)) * resScale
@@ -307,8 +441,10 @@ object LutMath {
                             b = (b * evMult).coerceIn(0f, 1f)
                         }
                         if (adj.wbRedShift != 0f || adj.wbBlueShift != 0f) {
-                            r = (r * rShift).coerceIn(0f, 1f)
-                            b = (b * bShift).coerceIn(0f, 1f)
+                            val pk = max(r, max(g, b))
+                            val hiProt = 1f - smoothstep(((pk - 0.78f) / 0.22f).coerceIn(0f, 1f)) * 0.72f
+                            r = (r * (1f + adj.wbRedShift * 0.14f * hiProt)).coerceIn(0f, 1f)
+                            b = (b * (1f + adj.wbBlueShift * 0.14f * hiProt)).coerceIn(0f, 1f)
                         }
                         if (adj.contrast != 0f || adj.highlights != 0f || adj.shadows != 0f || adj.fade != 0f) {
                             r = applyToneCurve(r, adj.contrast, adj.highlights, adj.shadows, adj.fade)
@@ -468,11 +604,17 @@ object LutMath {
 
     private fun applyShoulder(x: Float, roll: Float): Float {
         if (x <= 0f) return 0f
-        val knee = 1f - roll * 0.55f
+        val knee = 1f - roll * 0.45f
         if (x <= knee) return x
-        val excess = (x - knee) / (1.5f - knee).coerceAtLeast(0.1f)
-        val compressed = knee + (1f - knee) * (1f - 1f / (1f + excess * 1.4f))
-        return compressed.coerceIn(0f, 1f)
+        val targetWhite = 1f - roll * 0.02f
+        if (x < 1f) {
+            val u = (x - knee) / (1f - knee).coerceAtLeast(0.05f)
+            val curved = 1f - (1f - u).pow(1f + roll * 1.15f)
+            return lerp(knee, targetWhite, curved).coerceIn(0f, 1f)
+        }
+        // Over-exposed values (>1.0) compress continuously from targetWhite toward 1.0
+        val excess = (x - 1f) / (0.5f + roll)
+        return lerp(targetWhite, 1f, 1f - 1f / (1f + excess * 2.5f)).coerceIn(0f, 1f)
     }
 
     private fun applyToneCurve(

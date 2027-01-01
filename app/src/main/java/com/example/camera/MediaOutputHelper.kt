@@ -128,4 +128,46 @@ object MediaOutputHelper {
                 null
             }
         }
+
+    suspend fun saveCubeToDownloads(
+        context: Context,
+        displayName: String,
+        writerBlock: (java.io.OutputStream) -> Unit
+    ): Pair<Uri?, String?> = withContext(Dispatchers.IO) {
+        val safeBase = displayName.replace(Regex("[^A-Za-z0-9_\\-\\u0600-\\u06FF ]"), "")
+            .trim().replace(" ", "_").take(36).ifEmpty { "CineLUT_Recipe" }
+        val filename = "${safeBase}_${timestamp()}.cube"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, filename)
+                put(MediaStore.Downloads.MIME_TYPE, "application/octet-stream")
+                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/CineLUT")
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val resolver = context.contentResolver
+            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: return@withContext (null to null)
+            try {
+                resolver.openOutputStream(uri)?.use(writerBlock)
+                values.clear()
+                values.put(MediaStore.Downloads.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+                uri to filename
+            } catch (e: Exception) {
+                AppLogger.e("MediaOutputHelper", "saveCubeToDownloads failed", e)
+                resolver.delete(uri, null, null)
+                null to null
+            }
+        } else {
+            try {
+                val dir = File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "CineLUT").apply { mkdirs() }
+                val file = File(dir, filename)
+                file.outputStream().use(writerBlock)
+                Uri.fromFile(file) to filename
+            } catch (e: Exception) {
+                AppLogger.e("MediaOutputHelper", "saveCubeToDownloads legacy failed", e)
+                null to null
+            }
+        }
+    }
 }

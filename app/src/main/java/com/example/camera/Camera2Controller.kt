@@ -151,6 +151,7 @@ class Camera2Controller(private val context: Context) {
 
     private val isOpeningCamera = java.util.concurrent.atomic.AtomicBoolean(false)
     private var openCameraId: String? = null
+    private var sessionRetryCount = 0
     private var lastMeteringRegions: Array<MeteringRectangle>? = null
 
     var manualSettings = ManualCameraSettings()
@@ -409,6 +410,7 @@ class Camera2Controller(private val context: Context) {
                 object : CameraDevice.StateCallback() {
                     override fun onOpened(camera: CameraDevice) {
                         isOpeningCamera.set(false)
+                        sessionRetryCount = 0
                         cameraDevice = camera
                         createPreviewSession(enableRaw = enableRawStream)
                     }
@@ -454,7 +456,8 @@ class Camera2Controller(private val context: Context) {
                 .sortedByDescending {
                     val ratio = it.width.toFloat() / it.height.toFloat()
                     val is169 = abs(ratio - (16f / 9f)) < 0.08f
-                    (if (is169) 10_000_000L else 0L) + it.width.toLong() * it.height.toLong()
+                    val exact1080p = if (it.width == 1920 && it.height == 1080) 5_000_000L else 0L
+                    (if (is169) 10_000_000L else 0L) + exact1080p + it.width.toLong() * it.height.toLong()
                 }
                 .firstOrNull()
             target ?: Size(1920, 1080)
@@ -525,6 +528,7 @@ class Camera2Controller(private val context: Context) {
                 targets = targets,
                 callback = object : CameraCaptureSession.StateCallback() {
                     override fun onConfigured(session: CameraCaptureSession) {
+                        sessionRetryCount = 0
                         captureSession = session
                         _isCameraLive.value = true
                         AppLogger.i("Camera2Controller", "Preview session configured lens=${lens.label} size=${previewSize.width}x${previewSize.height} raw=$enableRaw")
@@ -532,16 +536,34 @@ class Camera2Controller(private val context: Context) {
                     }
 
                     override fun onConfigureFailed(session: CameraCaptureSession) {
-                        AppLogger.e("Camera2Controller", "Preview session onConfigureFailed lens=${lens.label} raw=$enableRaw")
-                        _isCameraLive.value = false
-                        _cameraError.value = "تعذر تهيئة جلسة الكاميرا"
+                        AppLogger.e("Camera2Controller", "Preview session onConfigureFailed lens=${lens.label} raw=$enableRaw retry=$sessionRetryCount")
+                        if (sessionRetryCount < 1 && cameraDevice != null) {
+                            sessionRetryCount++
+                            bgHandler?.postDelayed({
+                                if (cameraDevice != null && !_isRecordingVideo.value) {
+                                    createPreviewSession(enableRaw = enableRaw)
+                                }
+                            }, 300L)
+                        } else {
+                            _isCameraLive.value = false
+                            _cameraError.value = "تعذر تهيئة جلسة الكاميرا"
+                        }
                     }
                 }
             )
         } catch (e: Exception) {
-            AppLogger.e("Camera2Controller", "createPreviewSession failed", e)
-            _isCameraLive.value = false
-            _cameraError.value = e.message
+            AppLogger.e("Camera2Controller", "createPreviewSession failed retry=$sessionRetryCount", e)
+            if (sessionRetryCount < 1 && cameraDevice != null) {
+                sessionRetryCount++
+                bgHandler?.postDelayed({
+                    if (cameraDevice != null && !_isRecordingVideo.value) {
+                        createPreviewSession(enableRaw = enableRaw)
+                    }
+                }, 300L)
+            } else {
+                _isCameraLive.value = false
+                _cameraError.value = e.message
+            }
         }
     }
 
@@ -774,8 +796,9 @@ class Camera2Controller(private val context: Context) {
                     override fun onConfigured(session: CameraCaptureSession) {
                         captureSession = session
                         try {
+                            val surf = previewSurface ?: return
                             val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
-                            builder.addTarget(previewSurface!!)
+                            builder.addTarget(surf)
                             builder.addTarget(mr.surface)
                             builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(cfg.fps, cfg.fps))
                             applyManualParamsToBuilder(builder, lens, isVideoTemplate = true)
@@ -834,6 +857,8 @@ class Camera2Controller(private val context: Context) {
     private fun closeSessionOnly() {
         try { captureSession?.close() } catch (_: Exception) {}
         captureSession = null
+        try { previewSurface?.release() } catch (_: Exception) {}
+        previewSurface = null
         jpegReader?.close()
         jpegReader = null
         rawReader?.close()
